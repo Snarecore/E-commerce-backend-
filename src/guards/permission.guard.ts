@@ -25,8 +25,7 @@ const DEFAULT_METHOD_ACTION: Record<string, PermissionAction> = {
  * Module-level access control for admins. Runs after JwtAuthGuard and RolesGuard.
  *
  * - Only routes whose minimum role is admin are checked; customer routes stay as they are.
- * - An admin whose permission set is null is unrestricted (every admin that existed before
- *   this feature), so rolling this out does not lock anyone out.
+ * - A super admin (grants === null) passes; everyone else needs the key from their role.
  * - For a restricted admin it denies by default: an admin route with no permission mapping
  *   is refused rather than left open.
  */

@@ -49,29 +49,33 @@ const dto = (role?: Role) => ({
     role,
 });
 
-describe('AuthService.register — admin permissions', () => {
-    it('creates a new admin with no access, never unrestricted (permissions NULL)', async () => {
+describe('AuthService.register — admin access', () => {
+    it('creates a new admin with no access when none was granted (never super admin by default)', async () => {
         const { service, created } = setup();
         await service.register(dto(Role.ADMIN) as any, undefined, true);
 
         expect(created).toHaveLength(1);
-        expect(created[0].role).toBe(Role.ADMIN);
-        expect(created[0].permissions).toEqual([]);
+        expect(created[0]).toMatchObject({ role: Role.ADMIN, isSuperAdmin: false, adminRoleId: null });
     });
 
-    it('leaves customers without a permission set', async () => {
+    it('stores the access the controller validated against the creator', async () => {
         const { service, created } = setup();
-        await service.register(dto() as any);
+        await service.register(dto(Role.ADMIN) as any, undefined, true, { isSuperAdmin: false, adminRoleId: 'role-1' });
 
-        expect(created[0].role).toBe(Role.CUSTOMER);
-        expect(created[0]).not.toHaveProperty('permissions');
+        expect(created[0]).toMatchObject({ isSuperAdmin: false, adminRoleId: 'role-1' });
+    });
+
+    it('never gives a customer admin access, even if access is passed', async () => {
+        const { service, created } = setup();
+        await service.register(dto() as any, undefined, true, { isSuperAdmin: true, adminRoleId: 'role-1' });
+
+        expect(created[0]).toMatchObject({ role: Role.CUSTOMER, isSuperAdmin: false, adminRoleId: null });
     });
 
     it('ignores a role in the public sign-up body, so nobody self-registers as admin', async () => {
         const { service, created } = setup();
         await service.register(dto(Role.ADMIN) as any);
 
-        expect(created[0].role).toBe(Role.CUSTOMER);
-        expect(created[0]).not.toHaveProperty('permissions');
+        expect(created[0]).toMatchObject({ role: Role.CUSTOMER, isSuperAdmin: false, adminRoleId: null });
     });
 });

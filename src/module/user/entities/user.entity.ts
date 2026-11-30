@@ -2,7 +2,8 @@ import { AbstractEntity } from '../../../database/abstract.entity';
 import { Role } from '../../../enums/role.enum';
 import { ProductComment } from '../../inventory/product-comment/entities/product-comment.entity';
 import { Orders } from '../../order/entity/order.entity';
-import { Column, Entity, Index, OneToMany } from 'typeorm';
+import { Roles } from '../../roles/entities/role.entity';
+import { Column, Entity, Index, JoinColumn, ManyToOne, OneToMany } from 'typeorm';
 
 @Entity('user')
 export class User extends AbstractEntity {
@@ -45,11 +46,20 @@ export class User extends AbstractEntity {
 	role: Role;
 
 	/**
-	 * Admin permission keys (`module:action`, see permission-catalog.ts).
-	 * NULL = unrestricted admin. Ignored for customers.
+	 * Super admins have every permission and are the only admins who can create other super
+	 * admins. Explicit on purpose: a missing role never means "full access". Ignored for customers.
 	 */
-	@Column({ type: 'json', nullable: true, select: false })
-	permissions: string[] | null;
+	@Column({ type: 'boolean', default: false })
+	isSuperAdmin: boolean;
+
+	/** The admin role that grants this admin's permissions. NULL (and not super admin) = no access. */
+	@Index('IDX_user_adminRoleId')
+	@Column({ type: 'varchar', length: 36, nullable: true })
+	adminRoleId: string | null;
+
+	@ManyToOne(() => Roles, { nullable: true, onDelete: 'RESTRICT' })
+	@JoinColumn({ name: 'adminRoleId' })
+	adminRole?: Roles | null;
 
 	@OneToMany(() => Orders, (order) => order.user)
 	orders: Orders[];

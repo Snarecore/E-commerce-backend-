@@ -1,42 +1,41 @@
-import { Controller, Get, Post, Body, Patch, Param, Delete } from '@nestjs/common';
-import { DeleteInterface, RoleInterface } from '../../common/types';
+import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Req } from '@nestjs/common';
+import { Request } from 'express';
 import { CreateRoleDto } from './dto/create-role.dto';
 import { UpdateRoleDto } from './dto/update-role.dto';
-import { Roles } from './entities/role.entity';
 import { RolesService } from './roles.service';
 import { Roles as RequireRoles } from '../../decorators/role.decorator';
 import { Role } from '../../enums/role.enum';
 import { PermissionModule } from '../../decorators/permission.decorator';
 
+/** Admin roles (named permission sets). Reading needs role_management:read, changes need :update. */
 @RequireRoles(Role.ADMIN)
-// Legacy role-name table: managing it is part of role management
-@PermissionModule('role_management', { POST: 'update', DELETE: 'update' })
+@PermissionModule('role_management', { POST: 'update', PATCH: 'update', DELETE: 'update' })
 @Controller('roles')
 export class RolesController {
-  constructor(private readonly rolesService: RolesService) {}
+	constructor(private readonly rolesService: RolesService) {}
 
-  @Post()
-  async create(@Body() createRoleDto: CreateRoleDto): Promise<RoleInterface> {
-    return await this.rolesService.create(createRoleDto);
-  }
+	@Get()
+	findAll() {
+		return this.rolesService.findAll();
+	}
 
-  @Get()
-  async findAll(): Promise<Roles[]> {
-    return await this.rolesService.findAll();
-  }
+	@Get(':id')
+	findOne(@Param('id', new ParseUUIDPipe()) id: string) {
+		return this.rolesService.findOne(id);
+	}
 
-  @Get(':id')
-  async findOne(@Param('id') id: string): Promise<Roles | null> {
-    return await this.rolesService.findOne(id);
-  }
+	@Post()
+	create(@Req() req: Request, @Body() dto: CreateRoleDto) {
+		return this.rolesService.create((req.user as { id: string }).id, dto);
+	}
 
-  @Patch(':id')
-  update(@Param('id') id: string, @Body() updateRoleDto: UpdateRoleDto): Promise<Roles | null> {
-    return this.rolesService.update(id, updateRoleDto);
-  }
+	@Patch(':id')
+	update(@Req() req: Request, @Param('id', new ParseUUIDPipe()) id: string, @Body() dto: UpdateRoleDto) {
+		return this.rolesService.update((req.user as { id: string }).id, id, dto);
+	}
 
-  @Delete(':id')
-  async remove(@Param('id') id: string): Promise<DeleteInterface> {
-    return await this.rolesService.remove(id);
-  }
+	@Delete(':id')
+	remove(@Req() req: Request, @Param('id', new ParseUUIDPipe()) id: string) {
+		return this.rolesService.remove((req.user as { id: string }).id, id);
+	}
 }

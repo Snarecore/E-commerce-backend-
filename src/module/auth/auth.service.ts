@@ -307,7 +307,12 @@ export class AuthService {
 	}
 
 	// Public sign-up always creates a customer; only the admin-only route may pass allowRole
-	async register(dto: RegisterDto, req?: Request, allowRole = false): Promise<ApiResponse<User>> {
+	async register(
+		dto: RegisterDto,
+		req?: Request,
+		allowRole = false,
+		adminAccess?: { isSuperAdmin: boolean; adminRoleId: string | null }
+	): Promise<ApiResponse<User>> {
 		const { ipAddress, userAgent } = this.extractClientInfo(req);
 		const queryRunner = this.dataSource.createQueryRunner();
 		await queryRunner.connect();
@@ -329,11 +334,11 @@ export class AuthService {
 				...userData,
 				password: hashedPassword,
 				role,
-				// A new admin starts with no access. permissions NULL means unrestricted, so leaving
-				// it unset would let anyone holding only admins:create mint a full-access admin.
-				// Access is granted afterwards via PUT /admin-permissions/:userId, which enforces
-				// that a restricted admin can only grant what they hold.
-				...(role === Role.ADMIN ? { permissions: [] } : {})
+				// Admin access is explicit: the caller passes access already validated against the
+				// creator (AdminPermissionService.resolveAccessForNewAdmin). Without it a new admin
+				// is neither super admin nor assigned a role, i.e. has no access.
+				isSuperAdmin: role === Role.ADMIN ? Boolean(adminAccess?.isSuperAdmin) : false,
+				adminRoleId: role === Role.ADMIN ? (adminAccess?.adminRoleId ?? null) : null
 			});
 			const createdUser = await queryRunner.manager.save(User, userEntity);
 

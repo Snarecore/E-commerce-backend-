@@ -1,7 +1,7 @@
 import { Body, Controller, Get, Param, ParseUUIDPipe, Put, Req } from '@nestjs/common';
 import { Request } from 'express';
 import { AdminPermissionService } from './admin-permission.service';
-import { UpdateAdminPermissionsDto } from './dto/update-admin-permissions.dto';
+import { UpdateAdminAccessDto } from './dto/update-admin-access.dto';
 import { PermissionModule, SkipPermission } from '../../decorators/permission.decorator';
 import { Roles } from '../../decorators/role.decorator';
 import { Role } from '../../enums/role.enum';
@@ -32,16 +32,17 @@ export class AdminPermissionController {
         return this.service.listAdmins();
     }
 
+    /** Assigns a role, super admin access, or no access to an admin. */
     @Put(':userId')
-    updateAdminPermissions(
+    updateAdminAccess(
         @Req() req: Request,
         @Param('userId', new ParseUUIDPipe()) userId: string,
-        @Body() dto: UpdateAdminPermissionsDto
+        @Body() dto: UpdateAdminAccessDto
     ) {
-        return this.service.updateAdminPermissions(
+        return this.service.updateAdminAccess(
             (req.user as { id: string }).id,
             userId,
-            dto.permissions ?? null
+            dto.superAdmin === true ? { superAdmin: true } : { roleId: dto.roleId ?? null }
         );
     }
 }
