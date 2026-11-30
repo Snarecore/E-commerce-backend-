@@ -10,7 +10,9 @@ import { PolicyThreeCmsService } from './policy-three-cms.service';
 import { UpdatePolicyThreeCmsDto } from './dto/update-policy-three-cms.dto';
 import { PolicyThreeCmsInterface } from './type/policy-three-cms.type';
 import { PolicyThreeCms } from './entities/policy-three-cms.entity';
+import { PermissionModule } from '../../../../decorators/permission.decorator';
 
+@PermissionModule('policy', { POST: 'update' })
 @Controller({ path: "policy-three-cms", version: CONFIG.API_VERSION })
 export class PolicyThreeCmsController {
 	constructor(private readonly service: PolicyThreeCmsService) { }

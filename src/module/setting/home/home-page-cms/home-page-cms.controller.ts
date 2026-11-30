@@ -13,7 +13,9 @@ import { RolesGuard } from '../../../../guards/role.guard';
 import { Roles } from '../../../../decorators/role.decorator';
 import { Role } from '../../../../enums/role.enum';
 import { Public } from '../../../../decorators/public.decorator';
+import { PermissionModule } from '../../../../decorators/permission.decorator';
 
+@PermissionModule('home_cms', { POST: 'update' })
 @Controller({ path: "home-page-cms", version: CONFIG.API_VERSION })
 export class HomePageCmsController {
 	constructor(private readonly service: HomePageCmsService) { }

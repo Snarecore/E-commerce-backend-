@@ -14,7 +14,9 @@ import { JwtAuthGuard } from '../../../guards/jwt-auth.guard';
 import { RolesGuard } from '../../../guards/role.guard';
 import { Roles } from '../../../decorators/role.decorator';
 import { Role } from '../../../enums/role.enum';
+import { PermissionModule } from '../../../decorators/permission.decorator';
 
+@PermissionModule('category')
 @Controller({ path: "second-category", version: CONFIG.API_VERSION })
 export class SecondCategoryController {
 	constructor(private readonly service: SecondCategoryService) { }

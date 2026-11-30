@@ -6,8 +6,11 @@ import { Roles } from './entities/role.entity';
 import { RolesService } from './roles.service';
 import { Roles as RequireRoles } from '../../decorators/role.decorator';
 import { Role } from '../../enums/role.enum';
+import { PermissionModule } from '../../decorators/permission.decorator';
 
 @RequireRoles(Role.ADMIN)
+// Legacy role-name table: managing it is part of role management
+@PermissionModule('role_management', { POST: 'update', DELETE: 'update' })
 @Controller('roles')
 export class RolesController {
   constructor(private readonly rolesService: RolesService) {}

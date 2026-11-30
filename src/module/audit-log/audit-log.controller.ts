@@ -6,7 +6,9 @@ import { RolesGuard } from '../../guards/role.guard';
 import { Roles } from '../../decorators/role.decorator';
 import { Role } from '../../enums/role.enum';
 import { CONFIG } from '../../utils/config';
+import { PermissionModule } from '../../decorators/permission.decorator';
 
+@PermissionModule('audit_logs')
 @Controller({ path: 'audit-logs', version: CONFIG.API_VERSION })
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(Role.ADMIN)

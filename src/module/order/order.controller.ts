@@ -16,7 +16,9 @@ import { Role } from '../../enums/role.enum';
 import { Public } from '../../decorators/public.decorator';
 import { Request } from 'express';
 import { GUEST_ORDER_TOKEN_HEADER } from './utils/order-access.policy';
+import { PermissionModule } from '../../decorators/permission.decorator';
 
+@PermissionModule('orders')
 @Controller({ path: 'orders', version: CONFIG.API_VERSION })
 export class OrdersController {
 	constructor(private readonly service: OrdersService) {}

@@ -22,7 +22,9 @@ import {
 } from './entity/blacklist.entity';
 
 import { PhoneHashService } from './services/phone-hash.service';
+import { PermissionModule, RequirePermission } from '../../decorators/permission.decorator';
 
+@PermissionModule('blacklist')
 @Controller({
   path: 'site/blacklist',
   version: CONFIG.API_VERSION,
@@ -35,6 +37,7 @@ export class BlacklistController {
     private readonly phoneHashService: PhoneHashService,
   ) {}
 
+  @RequirePermission('blacklist:read', 'orders:read')
   @Get('evaluate')
   async evaluateCustomerRisk(
     @Query('phone') phone?: string,

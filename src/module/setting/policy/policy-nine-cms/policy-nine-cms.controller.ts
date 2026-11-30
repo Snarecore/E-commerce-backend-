@@ -10,7 +10,9 @@ import { PolicyNineCmsService } from './policy-nine-cms.service';
 import { UpdatePolicyNineCmsDto } from './dto/update-policy-nine-cms.dto';
 import { PolicyNineCmsInterface } from './type/policy-nine-cms.type';
 import { PolicyNineCms } from './entities/policy-nine-cms.entity';
+import { PermissionModule } from '../../../../decorators/permission.decorator';
 
+@PermissionModule('policy', { POST: 'update' })
 @Controller({ path: "policy-nine-cms", version: CONFIG.API_VERSION })
 export class PolicyNineCmsController {
 	constructor(private readonly service: PolicyNineCmsService) { }

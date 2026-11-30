@@ -32,12 +32,14 @@ import { PaymentWebhookInboxService } from './services/payment-webhook-inbox.ser
 import { PaymentEventSource, PaymentGateway } from './enums/payment.enum';
 import { OptionalJwtAuthGuard } from '../../guards/optional-jwt-auth.guard';
 import { GUEST_ORDER_TOKEN_HEADER } from '../order/utils/order-access.policy';
+import { PermissionModule } from '../../decorators/permission.decorator';
 
 interface RequestWithRawBody extends Request {
     rawBody?: Buffer;
     user?: any;
 }
 
+@PermissionModule('payments', { POST: 'update' })
 @Controller({ path: 'payments', version: CONFIG.API_VERSION })
 export class PaymentsController {
     constructor(

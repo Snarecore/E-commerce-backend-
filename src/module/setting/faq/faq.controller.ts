@@ -22,7 +22,9 @@ import { Role } from '../../../enums/role.enum';
 import { JwtAuthGuard } from '../../../guards/jwt-auth.guard';
 import { RolesGuard } from '../../../guards/role.guard';
 import { FaqFilterDto } from './dto/faq-filter.dto';
+import { PermissionModule } from '../../../decorators/permission.decorator';
 
+@PermissionModule('faq')
 @Controller({ path: 'faq', version: CONFIG.API_VERSION })
 export class FaqController {
     constructor(private readonly service: FaqService) {}

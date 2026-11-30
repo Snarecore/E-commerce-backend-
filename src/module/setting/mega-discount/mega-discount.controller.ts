@@ -6,7 +6,9 @@ import { Roles } from '../../../decorators/role.decorator';
 import { Role } from '../../../enums/role.enum';
 import { MegaDiscountService } from './mega-discount.service';
 import { UpdateMegaDiscountDto } from './dto/update-mega-discount.dto';
+import { PermissionModule } from '../../../decorators/permission.decorator';
 
+@PermissionModule('mega_discount')
 @Controller({ path: 'setting/mega-discount', version: CONFIG.API_VERSION })
 export class MegaDiscountController {
 	constructor(private readonly megaDiscountService: MegaDiscountService) {}

@@ -7,7 +7,9 @@ import { CouponService } from './coupon.service';
 import { CreateCouponDto } from './dto/create-coupon.dto';
 import { UpdateCouponDto } from './dto/update-coupon.dto';
 import { ValidateCouponDto } from './dto/validate-coupon.dto';
+import { PermissionModule } from '../../decorators/permission.decorator';
 
+@PermissionModule('coupons')
 @Controller({ path: 'coupons', version: CONFIG.API_VERSION })
 export class CouponController {
     constructor(private readonly couponService: CouponService) {}

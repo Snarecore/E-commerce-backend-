@@ -17,7 +17,9 @@ import { Role } from '../../../enums/role.enum';
 import { Public } from '../../../decorators/public.decorator';
 import { Request } from 'express';
 import { UpdateProductStatusDto } from './dto/update-product-status.dto';
+import { PermissionModule } from '../../../decorators/permission.decorator';
 
+@PermissionModule('product')
 @Controller({ path: "product", version: CONFIG.API_VERSION })
 export class ProductController {
 	constructor(private readonly service: ProductService) { }

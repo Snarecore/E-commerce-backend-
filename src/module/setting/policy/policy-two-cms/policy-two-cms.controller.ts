@@ -10,7 +10,9 @@ import { PolicyTwoCmsService } from './policy-two-cms.service';
 import { UpdatePolicyTwoCmsDto } from './dto/update-policy-two-cms.dto';
 import { PolicyTwoCmsInterface } from './type/policy-two-cms.type';
 import { PolicyTwoCms } from './entities/policy-two-cms.entity';
+import { PermissionModule } from '../../../../decorators/permission.decorator';
 
+@PermissionModule('policy', { POST: 'update' })
 @Controller({ path: "policy-two-cms", version: CONFIG.API_VERSION })
 export class PolicyTwoCmsController {
 	constructor(private readonly service: PolicyTwoCmsService) { }

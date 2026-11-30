@@ -14,7 +14,9 @@ import { AuditLogService } from '../../audit-log/audit-log.service';
 import { AuditAction } from '../../audit-log/constants/audit-action.enum';
 import { AuditModule } from '../../audit-log/constants/audit-module.enum';
 import { AuditTargetType } from '../../audit-log/constants/audit-target-type.enum';
+import { PermissionModule } from '../../../decorators/permission.decorator';
 
+@PermissionModule('email_settings', { POST: 'update' })
 @Controller({ path: 'email-setting', version: CONFIG.API_VERSION })
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(Role.ADMIN)

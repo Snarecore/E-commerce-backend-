@@ -12,13 +12,16 @@ import { RolesGuard } from '../../../guards/role.guard';
 import { Roles } from '../../../decorators/role.decorator';
 import { Role } from '../../../enums/role.enum';
 import { Request } from 'express';
+import { PermissionModule, RequirePermission } from '../../../decorators/permission.decorator';
 
+@PermissionModule('stock_adjustment')
 @Controller({ path: 'inventory', version: CONFIG.API_VERSION })
 export class InventoryEngineController {
     constructor(private readonly inventoryService: InventoryEngineService) {}
 
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
+    @RequirePermission('stock_ledger:read')
     @Get('movements')
     async getMovements(@Query() query: QueryStockMovementsDto): Promise<ApiResponse<any>> {
         const result = await this.inventoryService.getMovements(query);
@@ -32,6 +35,7 @@ export class InventoryEngineController {
 
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
+    @RequirePermission('product:read', 'stock_adjustment:read', 'orders:read')
     @Get('availability/:productId')
     async getAvailability(
         @Param('productId') productId: string,
@@ -123,6 +127,7 @@ export class InventoryEngineController {
 
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
+    @RequirePermission('stock_adjustment:update')
     @Post('adjustments/:id/approve')
     async approveAdjustment(
         @Param('id') id: string,
@@ -140,6 +145,7 @@ export class InventoryEngineController {
 
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
+    @RequirePermission('stock_adjustment:update')
     @Post('adjustments/:id/reject')
     async rejectAdjustment(
         @Param('id') id: string,
@@ -158,6 +164,7 @@ export class InventoryEngineController {
 
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
+    @RequirePermission('orders:update')
     @Post('returns/process')
     async processOrderReturn(
         @Body() body: ProcessReturnDto,
@@ -175,6 +182,7 @@ export class InventoryEngineController {
 
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
+    @RequirePermission('orders:update')
     @Post('exchanges/execute')
     async executeOrderExchange(
         @Body() body: ExecuteExchangeDto,
@@ -192,6 +200,7 @@ export class InventoryEngineController {
 
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
+    @RequirePermission('dashboard:read', 'low_stock:read', 'stock_ledger:read', 'stock_adjustment:read')
     @Get('analytics/summary')
     async getInventoryAnalytics(): Promise<ApiResponse<any>> {
         const result = await this.inventoryService.getInventoryAnalyticsSummary();
@@ -205,6 +214,7 @@ export class InventoryEngineController {
 
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
+    @RequirePermission('low_stock:read')
     @Get('alerts/low-stock')
     async getLowStockAlerts(
         @Query() query: QueryLowStockAlertsDto

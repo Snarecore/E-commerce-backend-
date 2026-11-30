@@ -22,7 +22,9 @@ import { PageMetaInterface } from './type/page-meta.type';
 import { PageMetaFilterDto } from './dto/page-meta-filter.dto';
 import { PageMeta } from './entities/page-meta.entity';
 import { UpdatePageMetaDto } from './dto/update-page-meta.dto';
+import { PermissionModule } from '../../../decorators/permission.decorator';
 
+@PermissionModule('page_meta')
 @Controller({ path: 'page-meta', version: CONFIG.API_VERSION })
 export class PageMetaController {
     constructor(private readonly service: PageMetaService) {}

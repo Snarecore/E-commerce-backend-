@@ -10,7 +10,9 @@ import { RolesGuard } from '../../../../guards/role.guard';
 import { Roles } from '../../../../decorators/role.decorator';
 import { Role } from '../../../../enums/role.enum';
 import { Public } from '../../../../decorators/public.decorator';
+import { PermissionModule } from '../../../../decorators/permission.decorator';
 
+@PermissionModule('contact', { POST: 'update' })
 @Controller({ path: "contact-page-cms", version: CONFIG.API_VERSION })
 export class ContactPageCmsController {
 	constructor(private readonly service: ContactPageCmsService) { }

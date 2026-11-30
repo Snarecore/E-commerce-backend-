@@ -324,10 +324,16 @@ export class AuthService {
 			}
 			const hashedPassword = await hashPassword(password);
 
+			const role = (allowRole && dto.role) || Role.CUSTOMER;
 			const userEntity = queryRunner.manager.create(User, {
 				...userData,
 				password: hashedPassword,
-				role: (allowRole && dto.role) || Role.CUSTOMER
+				role,
+				// A new admin starts with no access. permissions NULL means unrestricted, so leaving
+				// it unset would let anyone holding only admins:create mint a full-access admin.
+				// Access is granted afterwards via PUT /admin-permissions/:userId, which enforces
+				// that a restricted admin can only grant what they hold.
+				...(role === Role.ADMIN ? { permissions: [] } : {})
 			});
 			const createdUser = await queryRunner.manager.save(User, userEntity);
 

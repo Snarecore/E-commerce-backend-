@@ -14,10 +14,15 @@ import { UpdateUserProfileDto } from './dto/update-user-profile.dto';
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import { UploadMulterFile } from '../space-module/space-service';
 import { UpdatePasswordDto } from './dto/update-password.dto';
+import { AdminPermissionService } from '../admin-permission/admin-permission.service';
+import { RequirePermission } from '../../decorators/permission.decorator';
 
 @Controller({ path: 'user', version: CONFIG.API_VERSION })
 export class UserController {
-    constructor(private readonly userService: UserService) { }
+    constructor(
+        private readonly userService: UserService,
+        private readonly adminPermissionService: AdminPermissionService
+    ) { }
 
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.CUSTOMER)
@@ -47,8 +52,13 @@ export class UserController {
 
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
+    @RequirePermission('users:read', 'admins:read')
     @Get()
-    async findAll(@Query() dto: UserFilterDto): Promise<ApiResponse<{ data: UserInterface[]; total: number; page: number; limit: number; pageCount: number; }>> {
+    async findAll(@Req() req: Request, @Query() dto: UserFilterDto): Promise<ApiResponse<{ data: UserInterface[]; total: number; page: number; limit: number; pageCount: number; }>> {
+        // Listing admins and listing customers are separate permissions; an unfiltered list needs both
+        const actorId = (req.user as { id: string }).id;
+        if (dto.role !== Role.CUSTOMER) await this.adminPermissionService.assertPermission(actorId, 'admins:read');
+        if (dto.role !== Role.ADMIN) await this.adminPermissionService.assertPermission(actorId, 'users:read');
         return await this.userService.findAll(dto);
     }
 
@@ -61,8 +71,11 @@ export class UserController {
 
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
+    @RequirePermission('users:delete', 'admins:delete')
     @Delete(':id')
-    async remove(@Param('id') id: string): Promise<ApiResponse<boolean>> {
+    async remove(@Req() req: Request, @Param('id') id: string): Promise<ApiResponse<boolean>> {
+        // Removing an admin needs admins:delete, so users:delete cannot be used to remove admins
+        await this.adminPermissionService.assertCanDeleteUser((req.user as { id: string }).id, id);
         return await this.userService.remove(id);
     }
 }

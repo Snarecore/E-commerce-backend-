@@ -13,7 +13,9 @@ import { Roles } from '../../../decorators/role.decorator';
 import { Role } from '../../../enums/role.enum';
 import { HeaderFooterCms } from './entities/header-footer-cms.entity';
 import { Public } from '../../../decorators/public.decorator';
+import { PermissionModule, RequirePermission, SkipPermission } from '../../../decorators/permission.decorator';
 
+@PermissionModule('header_footer_cms', { POST: 'update' })
 @Controller({ path: "header-footer-cms", version: CONFIG.API_VERSION })
 export class HeaderFooterCmsController {
 	constructor(private readonly service: HeaderFooterCmsService) { }
@@ -37,6 +39,7 @@ export class HeaderFooterCmsController {
 
 	@UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
+	@SkipPermission()
 	@Get()
 	async findAll(): Promise<ApiResponse<HeaderFooterCms[]>> {
 		return await this.service.findAll();
@@ -44,6 +47,7 @@ export class HeaderFooterCmsController {
 
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
+	@RequirePermission('appearance:update')
 	@Post('theme')
 	async updateTheme(
 		@Body() body: { primaryColor?: string; secondaryColor?: string; themeConfig?: any }

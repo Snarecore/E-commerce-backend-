@@ -13,7 +13,9 @@ import { Request } from 'express';
 import { ProductReviewFilterDto } from './dto/product-review-filter.dto';
 import { UpdateProductReviewStatusDto } from './dto/update-product-review-status.dto';
 import { Public } from '../../../decorators/public.decorator';
+import { PermissionModule } from '../../../decorators/permission.decorator';
 
+@PermissionModule('product_review')
 @Controller({ path: "product-review", version: CONFIG.API_VERSION })
 export class ProductReviewController {
 	constructor(private readonly service: ProductReviewService) { }

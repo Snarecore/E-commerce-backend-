@@ -31,6 +31,7 @@ import { Message } from './entities/message.entity';
 import { Conversation } from '../conversation/entities/conversation.entity';
 import { EnrichedConversation } from '../conversation/type/conversation.type';
 import { SpaceService } from '../../space-module/space-service/space.service';
+import { PermissionModule } from '../../../decorators/permission.decorator';
 
 interface AuthenticatedUser {
     id: string;
@@ -43,6 +44,7 @@ interface AuthenticatedRequest extends Request {
     user: AuthenticatedUser;
 }
 
+@PermissionModule('chat')
 @Controller({ path: 'message', version: CONFIG.API_VERSION })
 export class MessageController {
     constructor(

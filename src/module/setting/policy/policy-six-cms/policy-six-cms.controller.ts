@@ -10,7 +10,9 @@ import { PolicySixCmsService } from './policy-six-cms.service';
 import { UpdatePolicySixCmsDto } from './dto/update-policy-six-cms.dto';
 import { PolicySixCmsInterface } from './type/policy-six-cms.type';
 import { PolicySixCms } from './entities/policy-six-cms.entity';
+import { PermissionModule } from '../../../../decorators/permission.decorator';
 
+@PermissionModule('policy', { POST: 'update' })
 @Controller({ path: "policy-six-cms", version: CONFIG.API_VERSION })
 export class PolicySixCmsController {
 	constructor(private readonly service: PolicySixCmsService) { }

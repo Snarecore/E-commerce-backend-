@@ -26,7 +26,9 @@ import { SocialLinkInterface } from './type/social-link.type';
 import { SocialLinkFilterDto } from './dto/social-link-filter.dto';
 import { SocialLink } from './entities/social-link.entity';
 import { UpdateSocialLinkDto } from './dto/update-social-link.dto';
+import { PermissionModule } from '../../../decorators/permission.decorator';
 
+@PermissionModule('social_links')
 @Controller({ path: 'social-link', version: CONFIG.API_VERSION })
 export class SocialLinkController {
     constructor(private readonly service: SocialLinkService) {}

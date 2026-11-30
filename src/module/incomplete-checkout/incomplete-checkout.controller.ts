@@ -12,7 +12,9 @@ import { TrackCheckoutDto } from './dto/track-checkout.dto';
 import { IncompleteCheckoutFilterDto } from './dto/incomplete-checkout-filter.dto';
 import { CreateRecoveryActivityDto } from './dto/create-recovery-activity.dto';
 import { UpdateCheckoutStatusDto } from './dto/update-checkout-status.dto';
+import { PermissionModule } from '../../decorators/permission.decorator';
 
+@PermissionModule('incomplete_checkout', { POST: 'update' })
 @Controller({ path: 'incomplete-checkouts', version: CONFIG.API_VERSION })
 export class IncompleteCheckoutController {
     constructor(private readonly service: IncompleteCheckoutService) {}

@@ -15,6 +15,7 @@ import { Throttle } from '@nestjs/throttler';
 import { FirebaseLoginDto } from './dto/firebase-login.dto';
 import { Roles } from '../../decorators/role.decorator';
 import { Role } from '../../enums/role.enum';
+import { RequirePermission, SkipPermission } from '../../decorators/permission.decorator';
 
 @Controller({ path: "auth", version: CONFIG.API_VERSION })
 export class AuthController {
@@ -31,6 +32,7 @@ export class AuthController {
 	}
 
 	@Roles(Role.ADMIN)
+	@RequirePermission('admins:create')
 	@Post('admin/register')
 	async adminRegister(
 		@Body() dto: RegisterDto,
@@ -77,6 +79,7 @@ export class AuthController {
 
 	@UseGuards(JwtAuthGuard)
 	@Roles(Role.ADMIN)
+	@SkipPermission()
 	@Get('admin/me')
 	async adminMe(@Req() req: any) {
 		return await this.authService.me(req.user);

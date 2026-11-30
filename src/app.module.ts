@@ -10,6 +10,8 @@ import { DataSource } from 'typeorm';
 import { getTypeOrmConfig } from './configs/typeorm.config';
 import { AuthModule } from './module/auth/auth.module';
 import { RolesModule } from './module/roles/roles.module';
+import { AdminPermissionModule } from './module/admin-permission/admin-permission.module';
+import { PermissionsGuard } from './guards/permission.guard';
 import { UserModule } from './module/user/user.module';
 import { HeroSliderModule } from './module/setting/hero-slider/hero-slider.module';
 import { SpaceModule } from './module/space-module/space.module';
@@ -130,6 +132,7 @@ import { AppController } from './app.controller';
 		AuthModule,
 		UserModule,
 		RolesModule,
+		AdminPermissionModule,
 		HeroSliderModule,
 		PromotionsModule,
 		MainCategoryModule,
@@ -201,6 +204,11 @@ import { AppController } from './app.controller';
 			provide: APP_GUARD,
 			useFactory: (reflector) => new RolesGuard(reflector),
 			inject: [Reflector]
+		},
+		{
+			// After RolesGuard: module-level access for restricted admins
+			provide: APP_GUARD,
+			useClass: PermissionsGuard
 		}
 	]
 })

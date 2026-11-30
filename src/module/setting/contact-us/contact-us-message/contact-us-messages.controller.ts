@@ -13,7 +13,9 @@ import { Roles } from '../../../../decorators/role.decorator';
 import { Role } from '../../../../enums/role.enum';
 import { Public } from '../../../../decorators/public.decorator';
 import { ContactUsMessageFilterDto } from './dto/contact-us-message-filter.dto';
+import { PermissionModule } from '../../../../decorators/permission.decorator';
 
+@PermissionModule('contact')
 @Controller({ path: "contact-us-message", version: CONFIG.API_VERSION })
 export class ContactUsMessageController {
 	constructor(private readonly service: ContactUsMessageService) { }

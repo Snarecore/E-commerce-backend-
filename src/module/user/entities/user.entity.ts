@@ -44,6 +44,13 @@ export class User extends AbstractEntity {
 	@Column({ type: 'enum', enum: Role, nullable: false })
 	role: Role;
 
+	/**
+	 * Admin permission keys (`module:action`, see permission-catalog.ts).
+	 * NULL = unrestricted admin. Ignored for customers.
+	 */
+	@Column({ type: 'json', nullable: true, select: false })
+	permissions: string[] | null;
+
 	@OneToMany(() => Orders, (order) => order.user)
 	orders: Orders[];
 

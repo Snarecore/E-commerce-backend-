@@ -17,7 +17,9 @@ import { JwtAuthGuard } from '../../guards/jwt-auth.guard';
 import { RolesGuard } from '../../guards/role.guard';
 import { Roles } from '../../decorators/role.decorator';
 import { Role } from '../../enums/role.enum';
+import { SkipPermission } from '../../decorators/permission.decorator';
 
+@SkipPermission()
 @Controller({
   path: 'site/notifications',
   version: CONFIG.API_VERSION,
