@@ -12,8 +12,9 @@ import { Payments } from '../../payments/entities/payment.entity';
 @Index('IDX_orders_payment_status', ['paymentStatus', 'createdAt'])
 // One gateway payment can settle at most one order
 @Index('UQ_orders_paymentIntentId', ['paymentIntentId'], { unique: true })
-// A retried checkout with the same idempotency key must not create a second order
-@Index('uq_orders_user_idempotency', ['userId', 'idempotencyKey'], { unique: true })
+// A retried checkout with the same idempotency key must not create a second order. Unique on the
+// key alone: guest orders have userId NULL, and NULLs never collide in a composite unique index.
+@Index('UQ_orders_idempotencyKey', ['idempotencyKey'], { unique: true })
 export class Orders extends AbstractEntity {
     @Column({ type: 'varchar', nullable: false })
     orderId: string;

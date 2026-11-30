@@ -7,6 +7,7 @@ import {
     IsObject,
     IsOptional,
     IsString,
+    Length,
     Min,
     ValidateNested
 } from 'class-validator';
@@ -154,8 +155,10 @@ export class CreateOrdersDto {
     @IsString()
     specialNote?: string;
 
+    // Client-generated random value (a UUID from the storefront), reused for every retry of one checkout
     @IsOptional()
     @IsString()
+    @Length(16, 128)
     idempotencyKey?: string;
 
     @IsOptional()

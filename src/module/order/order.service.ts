@@ -358,25 +358,8 @@ export class OrdersService {
             // 1. Idempotency Check with Customer Intent Fingerprint Verification
             const intentFingerprint = this.buildCustomerIntentFingerprint(dto, userId);
 
-            if (dto.idempotencyKey) {
-                const existingOrder = await this.repository.findOneByQuery({
-                    idempotencyKey: dto.idempotencyKey
-                });
-                if (existingOrder) {
-                    if (existingOrder.customerIntentFingerprint && existingOrder.customerIntentFingerprint !== intentFingerprint) {
-                        throw new HttpException(
-                            'Idempotency Conflict: A previous order exists with this idempotency key but with different cart items or details.',
-                            HttpStatus.CONFLICT
-                        );
-                    }
-                    return ResponseUtils.successResponseHandler(
-                        201,
-                        'Order already exists for this idempotency key.',
-                        'data',
-                        existingOrder
-                    );
-                }
-            }
+            const replayed = await this.replayIdempotentOrder(dto, userId, intentFingerprint);
+            if (replayed) return replayed;
 
             // 2. Payment method. Orders are always created unpaid; card payments start afterwards
             // via POST /payments/stripe/init (or SSLCommerz init), where the server sets the amount.
@@ -957,9 +940,62 @@ export class OrdersService {
             if (errno === 1213 || code === 'ER_LOCK_DEADLOCK' || errno === 1205 || code === 'ER_LOCK_WAIT_TIMEOUT') {
                 throw new HttpException('High concurrency detected on stock reservation. Please try placing your order again in a few moments.', HttpStatus.CONFLICT);
             }
+            // Two concurrent submits with the same key: the loser hits the unique index after the
+            // winner committed, so it answers with the winner's order instead of a 500.
+            if ((errno === 1062 || code === 'ER_DUP_ENTRY') && dto.idempotencyKey) {
+                const replayed = await this.replayIdempotentOrder(
+                    dto,
+                    userId,
+                    this.buildCustomerIntentFingerprint(dto, userId)
+                );
+                if (replayed) return replayed;
+            }
             // HttpExceptions keep their status; anything else is logged and masked by the global filter
             throw error;
         }
+    }
+
+    /**
+     * Returns the order already created for this idempotency key, or null when there is none.
+     *
+     * A replay must carry the same checkout intent (fingerprint). The key is a client-generated
+     * random UUID, so knowing it plus the identical cart and address identifies the same checkout,
+     * and the guest access token is re-issued so a guest whose first response was lost can still
+     * pay for and view the order. Legacy orders without a fingerprint are only replayed to their
+     * signed-in owner.
+     */
+    private async replayIdempotentOrder(
+        dto: CreateOrdersDto,
+        userId: string | null,
+        intentFingerprint: string
+    ): Promise<ApiResponse<OrdersInterface> | null> {
+        if (!dto.idempotencyKey) return null;
+
+        const existingOrder = await this.repository.findOneByQuery({ idempotencyKey: dto.idempotencyKey });
+        if (!existingOrder) return null;
+
+        const storedFingerprint = existingOrder.customerIntentFingerprint;
+        const isSameIntent = storedFingerprint
+            ? storedFingerprint === intentFingerprint
+            : Boolean(userId) && existingOrder.userId === userId;
+
+        if (!isSameIntent) {
+            throw new HttpException(
+                'Idempotency Conflict: A previous order exists with this idempotency key but with different cart items or details.',
+                HttpStatus.CONFLICT
+            );
+        }
+
+        const responseData = storedFingerprint
+            ? { ...existingOrder, guestAccessToken: GuestTokenUtil.generate(existingOrder.orderId, 7) }
+            : existingOrder;
+
+        return ResponseUtils.successResponseHandler(
+            201,
+            'Order already exists for this idempotency key.',
+            'data',
+            responseData
+        );
     }
 
     async updateOrderStatus(

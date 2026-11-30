@@ -204,15 +204,97 @@ describe('OrdersService', () => {
     });
 
     it('TEST 5: Duplicate request with idempotencyKey returns existing order', async () => {
-        const existingOrder = { id: 'order-idempotent-1', idempotencyKey: 'key-123' };
+        const existingOrder = { id: 'order-idempotent-1', userId: 'user-1', idempotencyKey: 'key-123-abcdef-ghij' };
         repositoryMock.findOneByQuery.mockResolvedValue(existingOrder);
 
-        const dto = { idempotencyKey: 'key-123', paymentMethod: 'COD', items: [{ productId: 'p1', quantity: 1 }] };
+        const dto = { idempotencyKey: 'key-123-abcdef-ghij', paymentMethod: 'COD', items: [{ productId: 'p1', quantity: 1 }] };
 
         const result = await service.create(dto as any, 'user-1');
 
         expect(result.data).toEqual(existingOrder);
         expect(queryRunnerMock.startTransaction).not.toHaveBeenCalled();
+    });
+
+    describe('idempotent replay', () => {
+        const guestDto = {
+            idempotencyKey: '9b2f4c1e-0d7a-4a8b-9c3e-5f6a7b8c9d0e',
+            paymentMethod: 'SSLCOMMERZ',
+            items: [{ productId: 'p1', quantity: 2, size: 'M' }],
+            shippingAddress: { address: 'House 1', city: 'Dhaka', phone: '01712345678' }
+        };
+        const fingerprintOf = (dto: any, userId: string | null) =>
+            (service as any).buildCustomerIntentFingerprint(dto, userId);
+
+        it('replays a guest order with the same intent and re-issues its guest access token', async () => {
+            const existingOrder = {
+                id: 'o-1',
+                orderId: 'BB100001',
+                userId: null,
+                idempotencyKey: guestDto.idempotencyKey,
+                customerIntentFingerprint: fingerprintOf(guestDto, null)
+            };
+            repositoryMock.findOneByQuery.mockResolvedValue(existingOrder);
+
+            const result = await service.create(guestDto as any, null);
+            const data = result.data as any;
+
+            expect(data.id).toBe('o-1');
+            expect(GuestTokenUtil.verify(data.guestAccessToken, 'BB100001')).toBe(true);
+            expect(queryRunnerMock.startTransaction).not.toHaveBeenCalled();
+        });
+
+        it('rejects a replay whose cart or address differs with 409', async () => {
+            repositoryMock.findOneByQuery.mockResolvedValue({
+                id: 'o-1',
+                orderId: 'BB100001',
+                idempotencyKey: guestDto.idempotencyKey,
+                customerIntentFingerprint: fingerprintOf({ ...guestDto, items: [{ productId: 'p1', quantity: 5, size: 'M' }] }, null)
+            });
+
+            await expect(service.create(guestDto as any, null)).rejects.toMatchObject({ status: 409 });
+            expect(queryRunnerMock.startTransaction).not.toHaveBeenCalled();
+        });
+
+        it('never hands a legacy order without a fingerprint to someone other than its owner', async () => {
+            repositoryMock.findOneByQuery.mockResolvedValue({
+                id: 'o-legacy',
+                orderId: 'BB100002',
+                userId: 'owner-1',
+                idempotencyKey: guestDto.idempotencyKey,
+                customerIntentFingerprint: null
+            });
+
+            await expect(service.create(guestDto as any, null)).rejects.toMatchObject({ status: 409 });
+            await expect(service.create(guestDto as any, 'someone-else')).rejects.toMatchObject({ status: 409 });
+        });
+
+        it('answers the losing request of a concurrent double-submit with the winning order instead of a 500', async () => {
+            const dto = {
+                idempotencyKey: '1c9e7f2a-3b4d-4e5f-8a6b-7c8d9e0f1a2b',
+                paymentMethod: 'COD',
+                items: [{ productId: 'product-race', quantity: 1 }]
+            };
+            const winner = {
+                id: 'o-winner',
+                orderId: 'BB100003',
+                userId: 'user-1',
+                idempotencyKey: dto.idempotencyKey,
+                customerIntentFingerprint: fingerprintOf(dto, 'user-1')
+            };
+            // First lookup: nothing yet. The insert then loses the race on the unique index.
+            repositoryMock.findOneByQuery.mockResolvedValueOnce(null).mockResolvedValueOnce(winner);
+            queryRunnerMock.manager.findOne.mockImplementation(async () => {
+                const dupErr: any = new Error("Duplicate entry for key 'UQ_orders_idempotencyKey'");
+                dupErr.errno = 1062;
+                dupErr.code = 'ER_DUP_ENTRY';
+                throw dupErr;
+            });
+
+            const result = await service.create(dto as any, 'user-1');
+
+            expect((result.data as any).id).toBe('o-winner');
+            expect(queryRunnerMock.rollbackTransaction).toHaveBeenCalled();
+        });
     });
 
     it('TEST 6: Updating to same status is idempotent and does not add duplicate statusHistory entry', async () => {
