@@ -151,7 +151,8 @@ export class VerificationChallengeService {
 
         const saved = await this.verificationRepo.save(challenge);
 
-        this.logger.log(`[OTP DISPATCH] ChallengeID=${saved.id} Phone=${canonicalPhone} Code=${isMockActive ? '123456' : otpCode} Provider=${provider}`);
+        // Never log a real OTP: anyone with log access could verify any customer's phone.
+        this.logger.log(`[OTP DISPATCH] ChallengeID=${saved.id} Phone=${canonicalPhone} Provider=${provider}`);
 
         return {
             challengeId: saved.id,
