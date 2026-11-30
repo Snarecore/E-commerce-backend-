@@ -11,6 +11,7 @@ import { PaymentWebhookInboxService } from '../services/payment-webhook-inbox.se
 import { ReconciliationService } from '../services/reconciliation.service';
 import { SslcommerzService } from '../services/sslcommerz.service';
 import { OrderExpiryWorker } from '../../order/order-expiry.worker';
+import { UnpaidOrderCancellationService } from '../../order/cancellation/unpaid-order-cancellation.service';
 import { PaymentsController } from '../payments.controller';
 import { Orders } from '../../order/entity/order.entity';
 import { Payments } from '../entities/payment.entity';
@@ -200,6 +201,7 @@ describe('Phase 5: 16 Failure Injection Chaos Tests', () => {
                 PaymentOutboxService,
                 ReconciliationService,
                 OrderExpiryWorker,
+                UnpaidOrderCancellationService,
                 PaymentsController,
                 { provide: getRepositoryToken(Orders), useValue: mockOrderRepo },
                 { provide: DataSource, useValue: mockDataSource },

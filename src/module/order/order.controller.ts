@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Body, Patch, Param, Delete, Query, UseGuards, Req, Headers } from '@nestjs/common';
+import { Controller, Get, Post, Body, Patch, Param, Query, UseGuards, Req, Headers, ParseUUIDPipe } from '@nestjs/common';
 import { CONFIG } from '../../utils/config';
 import { ApiResponse } from '../../utils/response.utils';
 import { CreateOrdersDto } from './dto/create-order.dto';
@@ -16,7 +16,9 @@ import { Role } from '../../enums/role.enum';
 import { Public } from '../../decorators/public.decorator';
 import { Request } from 'express';
 import { GUEST_ORDER_TOKEN_HEADER } from './utils/order-access.policy';
-import { PermissionModule } from '../../decorators/permission.decorator';
+import { PermissionModule, RequirePermission } from '../../decorators/permission.decorator';
+import { CancelOrderDto } from './dto/cancel-order.dto';
+import { OrderStatus } from '../../enums/order-status.enum';
 
 @PermissionModule('orders')
 @Controller({ path: 'orders', version: CONFIG.API_VERSION })
@@ -72,6 +74,11 @@ export class OrdersController {
 		@Body() dto: UpdateOrderStatusDto,
 		@Req() req: Request
 	): Promise<ApiResponse<Orders>> {
+		// Cancelling goes through the cancellation service, which checks the gateways before
+		// releasing an unpaid order's stock and queues a refund for a paid one.
+		if (dto.newStatus === OrderStatus.CANCELLED) {
+			return (await this.service.cancelOrder(id, req.user as any, null, dto.note)) as unknown as ApiResponse<Orders>;
+		}
 		// @ts-ignore
 		return await this.service.updateOrderStatus(id, dto, req?.user);
 	}
@@ -120,10 +127,37 @@ export class OrdersController {
 		return await this.service.generateCartRestorePayload(id, req?.user, guestToken);
 	}
 
-	@Delete(':id')
+	/**
+	 * Cancel an order: admins (orders:update, checked in the service), the owning customer, or a
+	 * guest holding the order's signed token. Unpaid orders are cancelled only after the gateways
+	 * confirm no money was taken; paid orders (admins only) are cancelled with a refund queued.
+	 */
+	@Public()
+	@UseGuards(OptionalJwtAuthGuard)
+	@Post(':id/cancel')
+	async cancel(
+		@Param('id') id: string,
+		@Body() dto: CancelOrderDto,
+		@Headers(GUEST_ORDER_TOKEN_HEADER) guestToken: string | undefined,
+		@Req() req: Request
+	) {
+		return await this.service.cancelOrder(id, req.user as any, guestToken, dto.reason);
+	}
+
+	// Orders are never deleted: finished orders are archived (hidden from the default list).
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
-	async remove(@Param('id') id: string): Promise<ApiResponse<boolean>> {
-		return await this.service.remove(id);
+	@RequirePermission('orders:update')
+	@Post(':id/archive')
+	async archive(@Param('id', new ParseUUIDPipe()) id: string, @Req() req: Request) {
+		return await this.service.archiveOrder(id, req.user);
+	}
+
+	@UseGuards(JwtAuthGuard, RolesGuard)
+	@Roles(Role.ADMIN)
+	@RequirePermission('orders:update')
+	@Post(':id/unarchive')
+	async unarchive(@Param('id', new ParseUUIDPipe()) id: string, @Req() req: Request) {
+		return await this.service.unarchiveOrder(id, req.user);
 	}
 }

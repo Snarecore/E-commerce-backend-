@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import { DataSource } from 'typeorm';
 import { OrderExpiryWorker } from './order-expiry.worker';
+import { UnpaidOrderCancellationService } from './cancellation/unpaid-order-cancellation.service';
 import { SslcommerzService } from '../payments/services/sslcommerz.service';
 import { Orders } from './entity/order.entity';
 import { Payments } from '../payments/entities/payment.entity';
@@ -62,6 +63,7 @@ describe('OrderExpiryWorker', () => {
         const module: TestingModule = await Test.createTestingModule({
             providers: [
                 OrderExpiryWorker,
+                UnpaidOrderCancellationService,
                 { provide: DataSource, useValue: mockDataSource },
                 { provide: SslcommerzService, useValue: mockSslcommerzService },
                 { provide: ConfigService, useValue: mockConfigService },

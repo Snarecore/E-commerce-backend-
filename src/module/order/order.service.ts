@@ -31,6 +31,9 @@ import { MegaDiscountRepository, SINGLETON_MEGA_DISCOUNT_ID } from '../setting/m
 import { MegaDiscount } from '../setting/mega-discount/entities/mega-discount.entity';
 import { GuestTokenUtil } from './utils/guest-token.util';
 import { getStoreCurrency } from '../../configs/store-currency';
+import { onlinePaymentDeadline } from '../../configs/payment-hold';
+import { UnpaidOrderCancellationService } from './cancellation/unpaid-order-cancellation.service';
+import { AdminPermissionService } from '../admin-permission/admin-permission.service';
 import { resolveOrderAccess, toCustomerOrderView } from './utils/order-access.policy';
 import { PaymentAttemptStatus } from '../payments/enums/payment.enum';
 import { VerificationConsumptionService } from '../checkout-verification/services/verification-consumption.service';
@@ -75,6 +78,16 @@ const RESTOCKED_STATUS_GROUP = new Set([
     OrderStatus.FAILED
 ]);
 
+/** Finished orders: nothing left to fulfil, pay or restock automatically, so they may be archived. */
+const ARCHIVABLE_ORDER_STATUSES = new Set<OrderStatus>([
+    OrderStatus.CANCELLED,
+    OrderStatus.REJECTED,
+    OrderStatus.FAILED,
+    OrderStatus.DELIVERED,
+    OrderStatus.COMPLETED,
+    OrderStatus.RETURNED
+]);
+
 import { SocketService } from '../socket/socket.service';
 import { SocketEvent, SOCKET_ROOMS } from '../socket/socket.constants';
 import { BlacklistService } from '../risk/services/blacklist.service';
@@ -113,7 +126,9 @@ export class OrdersService {
         @Optional() private readonly verificationConsumptionService?: VerificationConsumptionService,
         @Optional() private readonly verificationOrchestratorService?: VerificationOrchestratorService,
         @Optional() private readonly guestAccountClaimService?: GuestAccountClaimService,
-        @Optional() private readonly paidOrderApplier?: PaidOrderApplier
+        @Optional() private readonly paidOrderApplier?: PaidOrderApplier,
+        @Optional() private readonly unpaidCancellation?: UnpaidOrderCancellationService,
+        @Optional() private readonly adminPermissionService?: AdminPermissionService
     ) {}
 
     /**
@@ -643,7 +658,7 @@ export class OrdersService {
                         },
                         orderPaymentExpiresAt: (!finalPaymentMethod || finalPaymentMethod.toUpperCase() === 'COD' || finalPaymentMethod.toUpperCase() === 'CASH_ON_DELIVERY')
                             ? null
-                            : new Date(Date.now() + 48 * 60 * 60 * 1000), // 48-hour payment window for online gateways
+                            : onlinePaymentDeadline(), // online orders hold stock for 48h (ONLINE_PAYMENT_HOLD_MINUTES)
                         statusHistory: initialStatusHistory
                     } as any);
 
@@ -1401,6 +1416,9 @@ export class OrdersService {
                 .leftJoinAndSelect('order.payments', 'payments')
                 .where('order.isDeleted = false');
 
+            if (dto.archived === 'only') qb.andWhere('order.archivedAt IS NOT NULL');
+            else if (dto.archived !== 'include') qb.andWhere('order.archivedAt IS NULL');
+
             if (dto.userId) {
                 qb.andWhere('order.userId = :userId', { userId: dto.userId });
             }
@@ -1843,19 +1861,197 @@ export class OrdersService {
         }
     }
 
-    async remove(id: string): Promise<ApiResponse<boolean>> {
-        try {
-            const output = await this.repository.findOne(id);
-            if (!output) {
-                throw new HttpException('Data not found!', HttpStatus.NOT_FOUND);
+    /**
+     * Cancels an order. One entry point for admins and customers; it picks the safe path:
+     *
+     * - Unpaid order: the shared unpaid-order cancellation, which first asks the gateways
+     *   whether the customer was charged, then returns stock and coupon usage atomically.
+     *   Customers may do this only while the order is Pending; admins also from Order Placed
+     *   and Processing.
+     * - Paid order (admins only): the status transition to Cancelled, which returns stock and
+     *   queues the refund.
+     *
+     * Idempotent: cancelling a cancelled order returns it unchanged. Access is the same as
+     * viewing the order (admin, owner, or guest with the order's signed token); a stranger gets
+     * 404 so order numbers cannot be probed.
+     */
+    async cancelOrder(
+        idOrNumber: string,
+        requester: { id?: string; role?: string; name?: string; email?: string } | null | undefined,
+        guestToken: string | null | undefined,
+        reason?: string
+    ): Promise<ApiResponse<{ id: string; orderId: string; status: OrderStatus; paymentStatus: PaymentStatus }>> {
+        if (!this.unpaidCancellation) {
+            throw new HttpException('Order cancellation is not available.', HttpStatus.SERVICE_UNAVAILABLE);
+        }
+        const cleanId = (idOrNumber || '').replace(/^#/, '').trim();
+        const order = await this.repository.getRepository().findOne({
+            where: [
+                { id: cleanId, isDeleted: false },
+                { orderId: cleanId, isDeleted: false }
+            ],
+            relations: ['payments']
+        });
+        const access = order ? resolveOrderAccess(order, requester as any, guestToken) : null;
+        if (!order || !access) throw new HttpException('Order not found.', HttpStatus.NOT_FOUND);
+
+        const isAdmin = access === 'admin';
+        if (isAdmin && requester?.id && this.adminPermissionService) {
+            // This route is public (guests cancel with their token), so the permission guard
+            // does not run for it; admins are checked here instead.
+            await this.adminPermissionService.assertPermission(requester.id, 'orders:update');
+        }
+
+        const view = (o: Orders) => ({ id: o.id, orderId: o.orderId, status: o.status, paymentStatus: o.paymentStatus });
+        if (order.status === OrderStatus.CANCELLED) {
+            return ResponseUtils.successResponseHandler(200, 'Order is already cancelled.', 'data', view(order));
+        }
+
+        const cleanReason = (reason || '').trim();
+        const actorLabel = isAdmin ? 'admin' : 'customer';
+        const note = cleanReason ? `Cancelled by ${actorLabel}: ${cleanReason}` : `Cancelled by ${actorLabel}.`;
+        const payments = order.payments || [];
+        const allowedStatuses = isAdmin
+            ? [OrderStatus.PENDING, OrderStatus.ORDER_PLACED, OrderStatus.PROCESSING]
+            : [OrderStatus.PENDING];
+
+        const unpaidBlocker = this.unpaidCancellation.unpaidCancellationBlocker(order, payments, allowedStatuses);
+        if (unpaidBlocker) {
+            if (isAdmin && order.paymentStatus === PaymentStatus.PAID) {
+                // Paid: the regular transition returns stock and queues the refund
+                const res = await this.updateOrderStatus(order.id, { newStatus: OrderStatus.CANCELLED, note } as UpdateOrderStatusDto, requester);
+                return ResponseUtils.successResponseHandler(200, 'Order cancelled. The refund has been queued.', 'data', view(res.data as Orders));
             }
-            const response = await this.repository.softDelete(id);
-            const result = response !== null;
-            return ResponseUtils.deleteResponseHandler(200, 'Data deleted successfully.', result);
-        } catch (error: unknown) {
-            if (error instanceof HttpException) throw error;
-            // HttpExceptions keep their status; anything else is logged and masked by the global filter
-            throw error;
+            throw new HttpException(
+                isAdmin
+                    ? unpaidBlocker
+                    : 'This order can no longer be cancelled online. Please contact support.',
+                HttpStatus.CONFLICT
+            );
+        }
+
+        const result = await this.unpaidCancellation.cancel(order, {
+            actor: isAdmin ? 'admin' : 'customer',
+            actorId: requester?.id || null,
+            allowedStatuses,
+            paymentAttemptStatus: PaymentAttemptStatus.CANCELLED,
+            ledgerReason: isAdmin ? 'ADMIN_CANCELLED' : 'CUSTOMER_CANCELLED',
+            note
+        });
+
+        if (result.outcome === 'recovered_payment') {
+            throw new HttpException(
+                'A payment for this order was just confirmed, so it was not cancelled. ' +
+                    (isAdmin ? 'Cancel it again to cancel and refund it.' : 'Please contact support to cancel a paid order.'),
+                HttpStatus.CONFLICT
+            );
+        }
+        if (result.outcome === 'postponed') {
+            throw new HttpException(
+                'We are still confirming a payment for this order with the payment gateway. Please try again in a few minutes.',
+                HttpStatus.CONFLICT
+            );
+        }
+        if (result.outcome === 'skipped') {
+            throw new HttpException(isAdmin ? result.reason : 'This order can no longer be cancelled online. Please contact support.', HttpStatus.CONFLICT);
+        }
+
+        const cancelled = result.order;
+        this.afterOrderLifecycleChange(cancelled, {
+            action: AuditAction.ORDER_CANCELLED,
+            actor: requester,
+            actorRole: actorLabel,
+            note,
+            changes: { status: { from: order.status, to: OrderStatus.CANCELLED } }
+        });
+        return ResponseUtils.successResponseHandler(200, 'Order cancelled.', 'data', view(cancelled));
+    }
+
+    /**
+     * Hides a finished order from the default admin list. Orders are financial records and are
+     * never deleted; archiving changes no stock, coupon or payment state.
+     */
+    async archiveOrder(id: string, admin: any): Promise<ApiResponse<{ id: string; archivedAt: Date | null }>> {
+        return this.setArchived(id, admin, true);
+    }
+
+    async unarchiveOrder(id: string, admin: any): Promise<ApiResponse<{ id: string; archivedAt: Date | null }>> {
+        return this.setArchived(id, admin, false);
+    }
+
+    private async setArchived(id: string, admin: any, archive: boolean): Promise<ApiResponse<{ id: string; archivedAt: Date | null }>> {
+        const repo = this.repository.getRepository();
+        const order = await repo.findOne({ where: { id, isDeleted: false } });
+        if (!order) throw new HttpException('Order not found.', HttpStatus.NOT_FOUND);
+
+        if (archive) {
+            if (!ARCHIVABLE_ORDER_STATUSES.has(order.status)) {
+                throw new HttpException(
+                    `Only finished orders can be archived. This order is "${order.status}"; cancel or complete it first.`,
+                    HttpStatus.CONFLICT
+                );
+            }
+            if (order.paymentStatus === PaymentStatus.REVIEW_REQUIRED) {
+                throw new HttpException('Resolve the payment review before archiving this order.', HttpStatus.CONFLICT);
+            }
+        }
+        if (Boolean(order.archivedAt) === archive) {
+            return ResponseUtils.successResponseHandler(200, archive ? 'Order is already archived.' : 'Order is not archived.', 'data', { id: order.id, archivedAt: order.archivedAt });
+        }
+
+        const archivedAt = archive ? new Date() : null;
+        await repo.update(order.id, { archivedAt });
+        this.afterOrderLifecycleChange({ ...order, archivedAt } as Orders, {
+            action: archive ? AuditAction.ORDER_ARCHIVED : AuditAction.ORDER_UNARCHIVED,
+            actor: admin,
+            actorRole: 'admin',
+            note: archive ? 'Order archived.' : 'Order restored from archive.',
+            changes: { archivedAt: { from: order.archivedAt ?? null, to: archivedAt } },
+            notifyCustomer: false
+        });
+        return ResponseUtils.successResponseHandler(200, archive ? 'Order archived.' : 'Order restored from archive.', 'data', { id: order.id, archivedAt });
+    }
+
+    /** Socket fan-out and audit for lifecycle changes made outside updateOrderStatus. Never throws. */
+    private afterOrderLifecycleChange(
+        order: Orders,
+        opts: {
+            action: AuditAction;
+            actor: any;
+            actorRole: string;
+            note: string;
+            changes: Record<string, { from: unknown; to: unknown }>;
+            notifyCustomer?: boolean;
+        }
+    ): void {
+        try {
+            if (this.socketService) {
+                const payload = {
+                    orderId: order.id,
+                    rawOrderId: order.orderId,
+                    status: order.status,
+                    changedAt: new Date().toISOString(),
+                    note: opts.note
+                };
+                this.socketService.emitToRoom(SOCKET_ROOMS.ADMIN_ROOM, SocketEvent.ORDER_STATUS_UPDATED, payload);
+                if (opts.notifyCustomer !== false && order.userId) {
+                    this.socketService.emitToRoom(SOCKET_ROOMS.USER(order.userId), SocketEvent.ORDER_STATUS_UPDATED, payload);
+                }
+            }
+            this.auditLogService?.createAsyncLog({
+                actorId: opts.actor?.id || null,
+                actorName: opts.actor?.name || null,
+                actorEmail: opts.actor?.email || null,
+                actorRole: opts.actorRole,
+                action: opts.action,
+                module: AuditModule.ORDER,
+                targetId: order.id,
+                targetType: AuditTargetType.ORDER,
+                status: 'SUCCESS',
+                changes: { type: 'FIELD_DIFF', changedFields: opts.changes }
+            });
+        } catch (err: any) {
+            this.logger?.warn?.(`[Order ${order.orderId}] post-change notifications failed: ${err?.message}`);
         }
     }
 

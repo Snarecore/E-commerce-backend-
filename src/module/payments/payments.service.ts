@@ -44,6 +44,7 @@ import { TransactionIdUtil } from './utils/transaction-id.util';
 import { randomUUID } from 'crypto';
 import { resolveOrderAccess } from '../order/utils/order-access.policy';
 import { getStoreCurrency } from '../../configs/store-currency';
+import { onlinePaymentDeadline } from '../../configs/payment-hold';
 import { resolvePagination } from '../../utils/pagination.util';
 
 @Injectable()
@@ -673,9 +674,9 @@ export class PaymentsService {
             }
         }
 
-        // Update order overall payment window if not set (48 hours window)
+        // Start the order's payment window if not set (ONLINE_PAYMENT_HOLD_MINUTES)
         if (!order.orderPaymentExpiresAt) {
-            const newExpiry = new Date(Date.now() + 48 * 60 * 60 * 1000);
+            const newExpiry = onlinePaymentDeadline();
             order.orderPaymentExpiresAt = newExpiry;
             await orderRepo.update(order.id, { orderPaymentExpiresAt: newExpiry });
         }
@@ -783,10 +784,10 @@ export class PaymentsService {
                 }
                 await reclaimCouponUsage(queryRunner.manager, couponUsageOwner(lockedOrder));
 
-                // Revive order to PENDING and refresh payment expiry window (48 hours window)
+                // Revive order to PENDING and start a fresh payment window
                 lockedOrder.status = OrderStatus.PENDING;
                 lockedOrder.paymentStatus = PaymentStatus.PENDING;
-                lockedOrder.orderPaymentExpiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000);
+                lockedOrder.orderPaymentExpiresAt = onlinePaymentDeadline();
 
                 const nowIso = new Date().toISOString();
                 lockedOrder.statusHistory = [
@@ -891,9 +892,9 @@ export class PaymentsService {
             }
         }
 
-        // Harmonize order payment expiry window (48 hours window)
+        // Give an expired window a fresh one for this retry
         if (!order.orderPaymentExpiresAt || order.orderPaymentExpiresAt < new Date()) {
-            const newExpiry = new Date(Date.now() + 48 * 60 * 60 * 1000);
+            const newExpiry = onlinePaymentDeadline();
             order.orderPaymentExpiresAt = newExpiry;
             await orderRepo.update(order.id, { orderPaymentExpiresAt: newExpiry });
         }

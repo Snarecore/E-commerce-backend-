@@ -123,6 +123,14 @@ export class Orders extends AbstractEntity {
     @Column({ type: 'timestamp', nullable: true })
     orderPaymentExpiresAt: Date | null;
 
+    /**
+     * Hidden from the default admin order list. Only finished orders (cancelled, rejected,
+     * failed, delivered, completed, returned) can be archived; it never touches stock or money.
+     * Orders are financial records and are never deleted.
+     */
+    @Column({ type: 'timestamp', nullable: true })
+    archivedAt: Date | null;
+
     @Column({ type: 'boolean', default: false })
     isPhoneVerified: boolean;
 
