@@ -1,6 +1,7 @@
 import { AbstractEntity } from '../../../database/abstract.entity';
 import { Column, Entity, Index, JoinColumn, ManyToOne, OneToMany } from 'typeorm';
 import { OrderStatus, PaymentStatus } from '../../../enums/order-status.enum';
+import { OrderConfirmationSource, OrderConfirmationStatus } from '../enums/order-confirmation.enum';
 import { OrderSummary } from '../../order-summary/entity/order-summary.entity';
 import { User } from '../../user/entities/user.entity';
 import { Payments } from '../../payments/entities/payment.entity';
@@ -10,6 +11,8 @@ import { Payments } from '../../payments/entities/payment.entity';
 @Index('IDX_orders_user_created', ['userId', 'createdAt'])
 @Index('IDX_orders_status_created', ['status', 'createdAt'])
 @Index('IDX_orders_payment_status', ['paymentStatus', 'createdAt'])
+// The expiry worker scans pending confirmations by deadline
+@Index('IDX_orders_confirmation_deadline', ['confirmationStatus', 'confirmationDeadline'])
 // One gateway payment can settle at most one order
 @Index('UQ_orders_paymentIntentId', ['paymentIntentId'], { unique: true })
 // A retried checkout with the same idempotency key must not create a second order. Unique on the
@@ -130,6 +133,27 @@ export class Orders extends AbstractEntity {
      */
     @Column({ type: 'timestamp', nullable: true })
     archivedAt: Date | null;
+
+    /** Customer confirmation (see OrderConfirmationStatus). Separate from status and paymentStatus. */
+    @Column({ type: 'varchar', length: 16, nullable: true })
+    confirmationStatus: OrderConfirmationStatus | null;
+
+    /** When an unconfirmed order expires and releases its stock (UTC). */
+    @Column({ type: 'timestamp', nullable: true })
+    confirmationDeadline: Date | null;
+
+    @Column({ type: 'timestamp', nullable: true })
+    confirmedAt: Date | null;
+
+    @Column({ type: 'varchar', length: 16, nullable: true })
+    confirmedBy: OrderConfirmationSource | null;
+
+    @Column({ type: 'timestamp', nullable: true })
+    expiredAt: Date | null;
+
+    /** Confirmation reminders already sent (0, 1 = 24h before, 2 = 2h before the deadline). */
+    @Column({ type: 'tinyint', default: 0 })
+    confirmationRemindersSent: number;
 
     @Column({ type: 'boolean', default: false })
     isPhoneVerified: boolean;

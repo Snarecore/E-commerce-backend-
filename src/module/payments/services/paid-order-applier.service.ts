@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { OrderConfirmationSource, OrderConfirmationStatus } from '../../order/enums/order-confirmation.enum';
 import { randomBytes } from 'crypto';
 import { QueryRunner } from 'typeorm';
 import { OrderStatus, PaymentStatus } from '../../../enums/order-status.enum';
@@ -74,6 +75,13 @@ export class PaidOrderApplier {
         }
         order.paymentStatus = PaymentStatus.PAID;
         order.paymentMethod = gatewayLabel;
+        // A successful online payment is the customer's confirmation; no deadline applies any more
+        if (order.confirmationStatus !== OrderConfirmationStatus.CONFIRMED) {
+            order.confirmationStatus = OrderConfirmationStatus.CONFIRMED;
+            order.confirmedAt = new Date();
+            order.confirmedBy = OrderConfirmationSource.PAYMENT;
+            order.expiredAt = null;
+        }
 
         payment.needsAdminReview = false;
         payment.adminReviewReason = null;

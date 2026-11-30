@@ -11,6 +11,7 @@ import { PaymentsService } from '../../payments/payments.service';
 import { findOrderLines, releaseOrderStock, toReleaseMovements } from '../stock/order-stock';
 import { releaseCouponUsage } from '../../coupon/coupon-usage.ledger';
 import { InventoryEngineService } from '../../inventory-engine/services/inventory-engine.service';
+import { OrderConfirmationStatus } from '../enums/order-confirmation.enum';
 
 export type CancellationActor = 'system' | 'customer' | 'admin';
 
@@ -25,6 +26,11 @@ export interface UnpaidCancellationRequest {
     ledgerReason: string;
     /** Status-history note shown to admins and the customer. */
     note: string;
+    /**
+     * Confirmation expiry: only cancel while the order is still unconfirmed (a customer who
+     * confirms at the last second wins, decided under the row lock), and record it as EXPIRED.
+     */
+    confirmationExpiry?: boolean;
 }
 
 export type UnpaidCancellationResult =
@@ -70,7 +76,9 @@ export class UnpaidOrderCancellationService {
 
     /** `order` must include its `payments` relation. */
     async cancel(order: Orders, request: UnpaidCancellationRequest): Promise<UnpaidCancellationResult> {
-        const precheck = this.unpaidCancellationBlocker(order, order.payments || [], request.allowedStatuses);
+        const precheck =
+            this.unpaidCancellationBlocker(order, order.payments || [], request.allowedStatuses) ??
+            this.confirmationBlocker(order, request);
         if (precheck) return { outcome: 'skipped', reason: precheck };
 
         // Gateways are asked with no DB lock held
@@ -91,7 +99,9 @@ export class UnpaidOrderCancellationService {
             }
             // A webhook may have landed while the gateways were being asked
             const lockedPayments = await queryRunner.manager.find(Payments, { where: { orderId: lockedOrder.id } });
-            const blocker = this.unpaidCancellationBlocker(lockedOrder, lockedPayments, request.allowedStatuses);
+            const blocker =
+                this.unpaidCancellationBlocker(lockedOrder, lockedPayments, request.allowedStatuses) ??
+                this.confirmationBlocker(lockedOrder, request);
             if (blocker) {
                 await queryRunner.rollbackTransaction();
                 return { outcome: 'skipped', reason: blocker };
@@ -119,6 +129,10 @@ export class UnpaidOrderCancellationService {
 
             lockedOrder.status = OrderStatus.CANCELLED;
             lockedOrder.paymentStatus = PaymentStatus.UNPAID;
+            if (request.confirmationExpiry) {
+                lockedOrder.confirmationStatus = OrderConfirmationStatus.EXPIRED;
+                lockedOrder.expiredAt = new Date();
+            }
             lockedOrder.statusHistory = [
                 ...(lockedOrder.statusHistory || []),
                 {
@@ -155,6 +169,15 @@ export class UnpaidOrderCancellationService {
         }
         if (payments.some((p) => p.needsAdminReview || p.status === PaymentAttemptStatus.PROCESSING)) {
             return 'A payment for this order is being processed or reviewed.';
+        }
+        return null;
+    }
+
+    private confirmationBlocker(order: Orders, request: UnpaidCancellationRequest): string | null {
+        if (!request.confirmationExpiry) return null;
+        if (order.confirmationStatus === OrderConfirmationStatus.CONFIRMED) return 'The order was confirmed.';
+        if (order.confirmationStatus === OrderConfirmationStatus.PENDING && order.confirmationDeadline && order.confirmationDeadline.getTime() > Date.now()) {
+            return 'The confirmation deadline has not passed.';
         }
         return null;
     }

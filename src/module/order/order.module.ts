@@ -15,6 +15,7 @@ import { SocketModule } from '../socket/socket.module';
 import { RiskModule } from '../risk/risk.module';
 import { OrderExpiryWorker } from './order-expiry.worker';
 import { UnpaidOrderCancellationService } from './cancellation/unpaid-order-cancellation.service';
+import { OrderConfirmationNotifier } from './cancellation/order-confirmation-notifier.service';
 import { PaymentsModule } from '../payments/payments.module';
 import { EmailServiceModule } from '../email-service/email-sender.module';
 import { InventoryEngineModule } from '../inventory-engine/inventory-engine.module';
@@ -42,7 +43,8 @@ import { CheckoutVerificationModule } from '../checkout-verification/checkout-ve
 		OrderSummaryRepository,
 		ProductRepository,
 		OrderExpiryWorker,
-		UnpaidOrderCancellationService
+		UnpaidOrderCancellationService,
+		OrderConfirmationNotifier
 	],
 	exports: [OrdersService, OrdersRepository]
 })

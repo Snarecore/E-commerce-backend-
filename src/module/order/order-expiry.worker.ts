@@ -1,10 +1,12 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import { DataSource, LessThanOrEqual } from 'typeorm';
+import { DataSource, IsNull, LessThanOrEqual } from 'typeorm';
 import { Orders } from './entity/order.entity';
 import { OrderStatus, PaymentStatus } from '../../enums/order-status.enum';
 import { PaymentAttemptStatus } from '../payments/enums/payment.enum';
 import { UnpaidOrderCancellationService } from './cancellation/unpaid-order-cancellation.service';
+import { OrderConfirmationNotifier } from './cancellation/order-confirmation-notifier.service';
+import { OrderConfirmationStatus } from './enums/order-confirmation.enum';
 
 /** How long a postponed expiry waits before it is checked again. */
 const ORDER_EXPIRY_RECHECK_MS = 15 * 60 * 1000;
@@ -14,14 +16,15 @@ export class OrderExpiryWorker {
     private readonly logger = new Logger(OrderExpiryWorker.name);
     constructor(
         private readonly dataSource: DataSource,
-        private readonly cancellation: UnpaidOrderCancellationService
+        private readonly cancellation: UnpaidOrderCancellationService,
+        @Optional() private readonly notifier?: OrderConfirmationNotifier
     ) {}
 
     /**
      * Singleton cron execution guarded by MySQL Advisory Lock.
      * Enforces strict single-connection lifecycle for GET_LOCK and RELEASE_LOCK in nested try/finally.
      */
-    // Every 5 minutes, so an order is cancelled within minutes of its 48h window (ONLINE_PAYMENT_HOLD_MINUTES)
+    // Every 5 minutes, so an order is cancelled within minutes of its 48h window (ORDER_CONFIRMATION_WINDOW_MINUTES)
     @Cron(CronExpression.EVERY_5_MINUTES)
     async handleExpiredOrders(): Promise<void> {
         let queryRunner: any = null;
@@ -61,13 +64,31 @@ export class OrderExpiryWorker {
                 take: 20
             });
 
-            if (expiredCandidates.length === 0) return;
-
-            this.logger.log(`[Order Expiry Worker] Found ${expiredCandidates.length} candidate expired order(s).`);
-
-            for (const order of expiredCandidates) {
-                await this.processExpiredOrder(order);
+            if (expiredCandidates?.length) {
+                this.logger.log(`[Order Expiry Worker] Found ${expiredCandidates.length} candidate expired order(s).`);
+                for (const order of expiredCandidates) {
+                    await this.processExpiredOrder(order);
+                }
             }
+
+            // COD orders have no payment window: they expire when not confirmed within 48h
+            const unconfirmedCod = await orderRepo.find({
+                where: {
+                    status: OrderStatus.PENDING,
+                    confirmationStatus: OrderConfirmationStatus.PENDING,
+                    confirmationDeadline: LessThanOrEqual(now),
+                    orderPaymentExpiresAt: IsNull(),
+                    isDeleted: false
+                },
+                relations: ['payments'],
+                order: { confirmationDeadline: 'ASC' },
+                take: 20
+            });
+            for (const order of unconfirmedCod || []) {
+                await this.processUnconfirmedOrder(order);
+            }
+
+            await this.notifier?.sendDueReminders(now);
         } catch (err: any) {
             this.logger.error(`[Order Expiry Worker Error] ${err?.message}`);
         } finally {
@@ -114,14 +135,39 @@ export class OrderExpiryWorker {
                 paymentAttemptStatus: PaymentAttemptStatus.EXPIRED,
                 ledgerReason: 'EXPIRED_PAYMENT_TIMEOUT',
                 note: 'Order payment window expired without successful payment. Stock restored.',
+                confirmationExpiry: true,
             });
             if (result.outcome === 'postponed') {
                 await this.postpone(order, result.reason);
             } else if (result.outcome === 'skipped') {
                 this.logger.log(`[Order Expiry] Order ${order.orderId} not cancelled: ${result.reason}`);
+            } else if (result.outcome === 'cancelled') {
+                await this.notifier?.notifyExpired(result.order);
             }
         } catch (err: any) {
             this.logger.error(`[Order Expiry Transaction Error] Failed to cancel order ${order.orderId}: ${err?.message}`);
+        }
+    }
+
+    /** Expires a COD order nobody confirmed within its 48-hour window and releases its stock. */
+    async processUnconfirmedOrder(order: Orders): Promise<void> {
+        try {
+            const result = await this.cancellation.cancel(order, {
+                actor: 'system',
+                allowedStatuses: [OrderStatus.PENDING],
+                paymentAttemptStatus: PaymentAttemptStatus.EXPIRED,
+                ledgerReason: 'CONFIRMATION_EXPIRED',
+                note: 'Order was not confirmed within 48 hours. Stock released.',
+                confirmationExpiry: true,
+            });
+            if (result.outcome === 'cancelled') {
+                this.logger.log(`[Order Expiry] Order ${order.orderId} expired unconfirmed; stock released.`);
+                await this.notifier?.notifyExpired(result.order);
+            } else if (result.outcome !== 'recovered_payment') {
+                this.logger.log(`[Order Expiry] Order ${order.orderId} not expired: ${result.reason}`);
+            }
+        } catch (err: any) {
+            this.logger.error(`[Order Expiry Transaction Error] Failed to expire order ${order.orderId}: ${err?.message}`);
         }
     }
 }

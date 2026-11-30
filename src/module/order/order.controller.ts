@@ -144,6 +144,21 @@ export class OrdersController {
 		return await this.service.cancelOrder(id, req.user as any, guestToken, dto.reason);
 	}
 
+	/**
+	 * Confirm an order within its 48-hour window: the owning customer or a guest with the order's
+	 * signed token (COD), or an admin after a phone call (orders:update, checked in the service).
+	 */
+	@Public()
+	@UseGuards(OptionalJwtAuthGuard)
+	@Post(':id/confirm')
+	async confirm(
+		@Param('id') id: string,
+		@Headers(GUEST_ORDER_TOKEN_HEADER) guestToken: string | undefined,
+		@Req() req: Request
+	) {
+		return await this.service.confirmOrder(id, req.user as any, guestToken);
+	}
+
 	// Orders are never deleted: finished orders are archived (hidden from the default list).
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)

@@ -32,6 +32,7 @@ const CUSTOMER_ORDER_FIELDS = [
 	'megaDiscountApplied', 'megaDiscountPercentage', 'shippingAddress', 'specialNote',
 	'courierName', 'trackingId', 'courierTrackingLink', 'rejectionReason', 'rejectionMessage',
 	'isExchanged', 'exchangeCount', 'exchangedAt', 'orderPaymentExpiresAt', 'isPhoneVerified',
+	'confirmationStatus', 'confirmationDeadline', 'confirmedAt', 'confirmedBy', 'expiredAt',
 	'createdAt', 'updatedAt',
 ] as const;
 

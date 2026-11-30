@@ -44,7 +44,14 @@ import { TransactionIdUtil } from './utils/transaction-id.util';
 import { randomUUID } from 'crypto';
 import { resolveOrderAccess } from '../order/utils/order-access.policy';
 import { getStoreCurrency } from '../../configs/store-currency';
-import { onlinePaymentDeadline } from '../../configs/payment-hold';
+import { orderConfirmationDeadline } from '../../configs/order-confirmation-window';
+import { OrderConfirmationStatus } from '../order/enums/order-confirmation.enum';
+
+/** A fresh payment window also moves an unconfirmed order's confirmation deadline with it. */
+const pendingConfirmation = (order: { confirmationStatus?: OrderConfirmationStatus | null }, deadline: Date) =>
+    order.confirmationStatus === OrderConfirmationStatus.CONFIRMED
+        ? {}
+        : { confirmationStatus: OrderConfirmationStatus.PENDING, confirmationDeadline: deadline, expiredAt: null };
 import { resolvePagination } from '../../utils/pagination.util';
 
 @Injectable()
@@ -674,11 +681,11 @@ export class PaymentsService {
             }
         }
 
-        // Start the order's payment window if not set (ONLINE_PAYMENT_HOLD_MINUTES)
+        // Start the order's payment window if not set (ORDER_CONFIRMATION_WINDOW_MINUTES)
         if (!order.orderPaymentExpiresAt) {
-            const newExpiry = onlinePaymentDeadline();
+            const newExpiry = orderConfirmationDeadline();
             order.orderPaymentExpiresAt = newExpiry;
-            await orderRepo.update(order.id, { orderPaymentExpiresAt: newExpiry });
+            await orderRepo.update(order.id, { orderPaymentExpiresAt: newExpiry, ...pendingConfirmation(order, newExpiry) });
         }
 
         return {
@@ -787,7 +794,12 @@ export class PaymentsService {
                 // Revive order to PENDING and start a fresh payment window
                 lockedOrder.status = OrderStatus.PENDING;
                 lockedOrder.paymentStatus = PaymentStatus.PENDING;
-                lockedOrder.orderPaymentExpiresAt = onlinePaymentDeadline();
+                lockedOrder.orderPaymentExpiresAt = orderConfirmationDeadline();
+                // A revived order waits for confirmation (its payment) again, with a fresh window
+                lockedOrder.confirmationStatus = OrderConfirmationStatus.PENDING;
+                lockedOrder.confirmationDeadline = lockedOrder.orderPaymentExpiresAt;
+                lockedOrder.expiredAt = null;
+                lockedOrder.confirmationRemindersSent = 0;
 
                 const nowIso = new Date().toISOString();
                 lockedOrder.statusHistory = [
@@ -894,9 +906,9 @@ export class PaymentsService {
 
         // Give an expired window a fresh one for this retry
         if (!order.orderPaymentExpiresAt || order.orderPaymentExpiresAt < new Date()) {
-            const newExpiry = onlinePaymentDeadline();
+            const newExpiry = orderConfirmationDeadline();
             order.orderPaymentExpiresAt = newExpiry;
-            await orderRepo.update(order.id, { orderPaymentExpiresAt: newExpiry });
+            await orderRepo.update(order.id, { orderPaymentExpiresAt: newExpiry, ...pendingConfirmation(order, newExpiry) });
         }
 
         return {

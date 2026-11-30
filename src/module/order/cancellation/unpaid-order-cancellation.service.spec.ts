@@ -96,4 +96,42 @@ describe('UnpaidOrderCancellationService', () => {
         await expect(service.cancel(order({ paymentStatus: PaymentStatus.REVIEW_REQUIRED }), request)).resolves.toMatchObject({ outcome: 'skipped' });
         expect(ssl.queryTransaction).not.toHaveBeenCalled();
     });
+
+    describe('confirmation expiry (48h)', () => {
+        const expiry = { ...request, actor: 'system' as const, paymentAttemptStatus: PaymentAttemptStatus.EXPIRED as const, confirmationExpiry: true };
+        const past = new Date(Date.now() - 1000);
+
+        it('expires an unconfirmed COD order past its deadline and records EXPIRED', async () => {
+            const { service, queryRunner } = setup({
+                order: { status: OrderStatus.PENDING, paymentStatus: PaymentStatus.PENDING, confirmationStatus: 'PENDING' as any, confirmationDeadline: past },
+                payments: [],
+            });
+            const result = await service.cancel(order({ payments: [], confirmationStatus: 'PENDING' as any, confirmationDeadline: past }), expiry);
+
+            expect(result.outcome).toBe('cancelled');
+            const saved = queryRunner.manager.save.mock.calls.map((c: unknown[]) => c[0]).find((e: any) => e.orderId === 'BB1');
+            expect(saved).toMatchObject({ status: OrderStatus.CANCELLED, confirmationStatus: 'EXPIRED', expiredAt: expect.any(Date) });
+        });
+
+        it('lets a customer who confirmed at the last second win (re-checked under the lock)', async () => {
+            const { service, queryRunner } = setup({
+                order: { status: OrderStatus.PENDING, paymentStatus: PaymentStatus.PENDING, confirmationStatus: 'CONFIRMED' as any },
+                payments: [],
+            });
+            const result = await service.cancel(order({ payments: [], confirmationStatus: 'PENDING' as any, confirmationDeadline: past }), expiry);
+
+            expect(result).toMatchObject({ outcome: 'skipped', reason: 'The order was confirmed.' });
+            expect(queryRunner.manager.update).not.toHaveBeenCalled();
+            expect(queryRunner.rollbackTransaction).toHaveBeenCalled();
+        });
+
+        it('never expires an order before its deadline', async () => {
+            const { service, queryRunner } = setup({ order: {}, payments: [] });
+            const future = new Date(Date.now() + 3600_000);
+            await expect(
+                service.cancel(order({ payments: [], confirmationStatus: 'PENDING' as any, confirmationDeadline: future }), expiry)
+            ).resolves.toMatchObject({ outcome: 'skipped' });
+            expect(queryRunner.startTransaction).not.toHaveBeenCalled();
+        });
+    });
 });

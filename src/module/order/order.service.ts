@@ -31,7 +31,8 @@ import { MegaDiscountRepository, SINGLETON_MEGA_DISCOUNT_ID } from '../setting/m
 import { MegaDiscount } from '../setting/mega-discount/entities/mega-discount.entity';
 import { GuestTokenUtil } from './utils/guest-token.util';
 import { getStoreCurrency } from '../../configs/store-currency';
-import { onlinePaymentDeadline } from '../../configs/payment-hold';
+import { orderConfirmationDeadline } from '../../configs/order-confirmation-window';
+import { OrderConfirmationSource, OrderConfirmationStatus } from './enums/order-confirmation.enum';
 import { UnpaidOrderCancellationService } from './cancellation/unpaid-order-cancellation.service';
 import { AdminPermissionService } from '../admin-permission/admin-permission.service';
 import { resolveOrderAccess, toCustomerOrderView } from './utils/order-access.policy';
@@ -77,6 +78,9 @@ const RESTOCKED_STATUS_GROUP = new Set([
     // Returned items must go through ReturnInspection (Phase 5 / RMA) to verify condition before restock.
     OrderStatus.FAILED
 ]);
+
+/** Statuses that move a pending order into fulfilment. */
+const ORDER_FORWARD_STATUSES = new Set<string>([OrderStatus.ORDER_PLACED, OrderStatus.PROCESSING, OrderStatus.SHIPPED]);
 
 /** Finished orders: nothing left to fulfil, pay or restock automatically, so they may be archived. */
 const ARCHIVABLE_ORDER_STATUSES = new Set<OrderStatus>([
@@ -619,6 +623,8 @@ export class OrdersService {
                         email: dto.shippingAddress?.email || dto.email || dto.customerEmail || ''
                     };
 
+                    const isCodOrder = !finalPaymentMethod || ['COD', 'CASH_ON_DELIVERY'].includes(finalPaymentMethod.toUpperCase());
+                    const confirmationDeadline = orderConfirmationDeadline();
                     const orderEntity = queryRunner.manager.create(Orders, {
                         orderId: uniqueOrderId,
                         userId: customerUserId || userId || null,
@@ -656,9 +662,17 @@ export class OrdersService {
                                 size: p.selectedSize || ''
                             }))
                         },
-                        orderPaymentExpiresAt: (!finalPaymentMethod || finalPaymentMethod.toUpperCase() === 'COD' || finalPaymentMethod.toUpperCase() === 'CASH_ON_DELIVERY')
-                            ? null
-                            : onlinePaymentDeadline(), // online orders hold stock for 48h (ONLINE_PAYMENT_HOLD_MINUTES)
+                        // Online: the payment window. COD: no payment window, confirmation below applies.
+                        orderPaymentExpiresAt: isCodOrder ? null : confirmationDeadline,
+                        // Every order holds stock for 48h until confirmed (customer for COD, payment for
+                        // online). An order an admin places after a phone call is confirmed by that call.
+                        ...(options.placedByAdminId
+                            ? {
+                                  confirmationStatus: OrderConfirmationStatus.CONFIRMED,
+                                  confirmedAt: new Date(),
+                                  confirmedBy: OrderConfirmationSource.ADMIN
+                              }
+                            : { confirmationStatus: OrderConfirmationStatus.PENDING, confirmationDeadline }),
                         statusHistory: initialStatusHistory
                     } as any);
 
@@ -1088,6 +1102,18 @@ export class OrdersService {
 
             // 4. Update Order Fields
             order.status = targetStatus;
+
+            // An admin moving a pending order forward has confirmed it with the customer (the
+            // phone-confirmation fallback), so it must never be expired afterwards.
+            if (
+                currentStatus === OrderStatus.PENDING &&
+                ORDER_FORWARD_STATUSES.has(targetStatus) &&
+                order.confirmationStatus === OrderConfirmationStatus.PENDING
+            ) {
+                order.confirmationStatus = OrderConfirmationStatus.CONFIRMED;
+                order.confirmedAt = new Date();
+                order.confirmedBy = OrderConfirmationSource.ADMIN;
+            }
 
             if (targetStatus === OrderStatus.REJECTED || (targetStatus as string) === 'Rejected') {
                 if (dto.rejectionReason) order.rejectionReason = dto.rejectionReason;
@@ -1965,6 +1991,96 @@ export class OrdersService {
             changes: { status: { from: order.status, to: OrderStatus.CANCELLED } }
         });
         return ResponseUtils.successResponseHandler(200, 'Order cancelled.', 'data', view(cancelled));
+    }
+
+    /**
+     * Confirms a placed order within its 48-hour window, so it is not expired.
+     *
+     * - Customer (owner, or guest with the order's signed token, e.g. from the email link):
+     *   COD orders only; an online order is confirmed by paying it.
+     * - Admin (orders:update): after confirming with the customer by phone.
+     *
+     * Idempotent. Decided under the order's row lock, so it cannot interleave with the expiry
+     * worker: whichever commits first wins, and a confirmation after the deadline is refused.
+     */
+    async confirmOrder(
+        idOrNumber: string,
+        requester: { id?: string; role?: string; name?: string; email?: string } | null | undefined,
+        guestToken: string | null | undefined
+    ): Promise<ApiResponse<{ id: string; orderId: string; confirmationStatus: OrderConfirmationStatus | null; confirmedAt: Date | null }>> {
+        const cleanId = (idOrNumber || '').replace(/^#/, '').trim();
+        const found = await this.repository.getRepository().findOne({
+            where: [
+                { id: cleanId, isDeleted: false },
+                { orderId: cleanId, isDeleted: false }
+            ]
+        });
+        const access = found ? resolveOrderAccess(found, requester as any, guestToken) : null;
+        if (!found || !access) throw new HttpException('Order not found.', HttpStatus.NOT_FOUND);
+
+        const isAdmin = access === 'admin';
+        if (isAdmin && requester?.id && this.adminPermissionService) {
+            await this.adminPermissionService.assertPermission(requester.id, 'orders:update');
+        }
+        const isCod = !found.paymentMethod || ['COD', 'CASH_ON_DELIVERY'].includes(found.paymentMethod.toUpperCase());
+        const view = (o: Orders) => ({ id: o.id, orderId: o.orderId, confirmationStatus: o.confirmationStatus, confirmedAt: o.confirmedAt });
+
+        const confirmed = await this.dataSource.transaction(async (manager) => {
+            const order = await manager.findOne(Orders, { where: { id: found.id }, lock: { mode: 'pessimistic_write' } });
+            if (!order) throw new HttpException('Order not found.', HttpStatus.NOT_FOUND);
+
+            if (order.confirmationStatus === OrderConfirmationStatus.CONFIRMED) return { order, changed: false };
+            if (order.confirmationStatus === OrderConfirmationStatus.EXPIRED || order.status === OrderStatus.CANCELLED) {
+                throw new HttpException(
+                    'This order was not confirmed within 48 hours and has expired. Please place a new order.',
+                    HttpStatus.CONFLICT
+                );
+            }
+            if (order.status !== OrderStatus.PENDING || order.confirmationStatus !== OrderConfirmationStatus.PENDING) {
+                // Already in fulfilment (or from before confirmations): nothing to confirm
+                return { order, changed: false };
+            }
+            if (order.confirmationDeadline && order.confirmationDeadline.getTime() <= Date.now()) {
+                throw new HttpException(
+                    'The 48-hour confirmation window has passed. Please place a new order.',
+                    HttpStatus.CONFLICT
+                );
+            }
+            if (!isCod && order.paymentStatus !== PaymentStatus.PAID) {
+                throw new HttpException(
+                    'Online orders are confirmed by completing the payment. Please complete the payment.',
+                    HttpStatus.CONFLICT
+                );
+            }
+
+            const by = isAdmin ? OrderConfirmationSource.ADMIN : OrderConfirmationSource.CUSTOMER;
+            order.confirmationStatus = OrderConfirmationStatus.CONFIRMED;
+            order.confirmedAt = new Date();
+            order.confirmedBy = by;
+            order.statusHistory = [
+                ...(order.statusHistory || []),
+                {
+                    status: order.status,
+                    timestamp: order.confirmedAt.toISOString(),
+                    updatedBy: by,
+                    updatedByUserId: requester?.id || '',
+                    note: isAdmin ? 'Order confirmed with the customer by admin.' : 'Order confirmed by the customer.'
+                }
+            ];
+            return { order: await manager.save(order), changed: true };
+        });
+
+        if (!confirmed.changed) {
+            return ResponseUtils.successResponseHandler(200, 'Order is already confirmed.', 'data', view(confirmed.order));
+        }
+        this.afterOrderLifecycleChange(confirmed.order, {
+            action: AuditAction.ORDER_CONFIRMED,
+            actor: requester,
+            actorRole: isAdmin ? 'admin' : 'customer',
+            note: isAdmin ? 'Order confirmed with the customer by admin.' : 'Order confirmed by the customer.',
+            changes: { confirmationStatus: { from: OrderConfirmationStatus.PENDING, to: OrderConfirmationStatus.CONFIRMED } }
+        });
+        return ResponseUtils.successResponseHandler(200, 'Order confirmed. Thank you!', 'data', view(confirmed.order));
     }
 
     /**
