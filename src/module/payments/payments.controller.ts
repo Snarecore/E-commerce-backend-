@@ -26,6 +26,7 @@ import { Role } from '../../enums/role.enum';
 import { CONFIG } from '../../utils/config';
 import { SslcommerzInitDto } from './dto/sslcommerz-init.dto';
 import { PaymentFilterDto } from './dto/payment-filter.dto';
+import { AdminPaymentReviewDto } from './dto/admin-payment-review.dto';
 import { PaymentsService } from './payments.service';
 import { PaymentConfirmationService } from './services/payment-confirmation.service';
 import { PaymentWebhookInboxService } from './services/payment-webhook-inbox.service';
@@ -385,15 +386,16 @@ export class PaymentsController {
     @Roles(Role.ADMIN)
     async adminReview(
         @Param('paymentId') paymentId: string,
-        @Body() body: { action: 'APPROVE' | 'REJECT' | 'HOLD'; reason: string },
+        @Body() body: AdminPaymentReviewDto,
         @Req() req: RequestWithRawBody
     ) {
         const adminUserId = req.user?.id || 'admin-system';
         return this.paymentsService.adminReviewAction(
             paymentId,
             body.action,
-            body.reason || 'Admin manual review',
-            adminUserId
+            body.reason,
+            adminUserId,
+            { externalRefundReference: body.externalRefundReference }
         );
     }
 

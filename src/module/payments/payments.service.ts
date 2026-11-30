@@ -6,6 +6,7 @@ import {
     NotFoundException,
     Logger,
     ConflictException,
+    ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -31,6 +32,7 @@ import { PaymentAttemptStatus, PaymentEventSource, PaymentGateway, PaymentMethod
 import { SslcommerzService } from './services/sslcommerz.service';
 import { PaidOrderApplier } from './services/paid-order-applier.service';
 import { getPaymentStartBlocker } from './utils/paid-order.policy';
+import { PaymentStateMachine } from './utils/payment-state-machine';
 import { findOrderLines, releaseOrderStock, reserveOrderStock } from '../order/stock/order-stock';
 import { couponUsageOwner, releaseCouponUsage, reclaimCouponUsage } from '../coupon/coupon-usage.ledger';
 import { PaymentConfirmationService } from './services/payment-confirmation.service';
@@ -1464,7 +1466,8 @@ export class PaymentsService {
         paymentId: string,
         action: 'APPROVE' | 'REJECT' | 'HOLD',
         reason: string,
-        adminUserId: string
+        adminUserId: string,
+        options: { externalRefundReference?: string } = {}
     ): Promise<{ success: boolean; message: string }> {
         const paymentRepo = this.dataSource.getRepository(Payments);
 
@@ -1538,77 +1541,175 @@ export class PaymentsService {
         }
 
         if (action === 'REJECT') {
-            const queryRunner = this.dataSource.createQueryRunner();
-            await queryRunner.connect();
-            await queryRunner.startTransaction();
-            try {
-                const lockedPayment = await queryRunner.manager.findOne(Payments, {
-                    where: { id: paymentId },
-                    lock: { mode: 'pessimistic_write' }
-                });
-                if (!lockedPayment) throw new NotFoundException('Payment not found');
-
-                lockedPayment.status = PaymentAttemptStatus.FAILED;
-                lockedPayment.failureCode = 'ADMIN_REJECTED';
-                lockedPayment.failureReason = reason;
-                lockedPayment.needsAdminReview = false;
-                await queryRunner.manager.save(lockedPayment);
-
-                const lockedOrder = await queryRunner.manager.findOne(Orders, {
-                    where: { id: lockedPayment.orderId },
-                    relations: ['orderSummaries'],
-                    lock: { mode: 'pessimistic_write' }
-                });
-
-                // Only an order that is still waiting for this payment is cancelled. One that is paid by
-                // another attempt, already dispatched, or already closed keeps its status and stock.
-                const awaitingPayment =
-                    lockedOrder &&
-                    lockedOrder.paymentStatus !== PaymentStatus.PAID &&
-                    (lockedOrder.status === OrderStatus.PENDING || lockedOrder.status === OrderStatus.ORDER_PLACED);
-
-                if (lockedOrder && awaitingPayment) {
-                    await releaseOrderStock(queryRunner.manager, lockedOrder.orderSummaries || []);
-                    await releaseCouponUsage(queryRunner.manager, lockedOrder.orderId);
-
-                    lockedOrder.status = OrderStatus.CANCELLED;
-                    lockedOrder.paymentStatus = PaymentStatus.FAILED;
-                    lockedOrder.statusHistory = [
-                        ...(lockedOrder.statusHistory || []),
-                        {
-                            status: OrderStatus.CANCELLED,
-                            timestamp: new Date().toISOString(),
-                            updatedBy: 'admin',
-                            note: `Payment rejected by admin: ${reason}`,
-                        },
-                    ];
-                    await queryRunner.manager.save(lockedOrder);
-                }
-
-                // Audit Log
-                const auditLog = queryRunner.manager.create(PaymentAuditLogs, {
-                    paymentId: lockedPayment.id,
-                    action: 'ADMIN_PAYMENT_REJECT',
-                    actorId: adminUserId,
-                    actorRole: 'admin',
-                    previousState,
-                    newState: PaymentAttemptStatus.FAILED,
-                    reason,
-                    metadata: { tranId: lockedPayment.tranId }
-                });
-                await queryRunner.manager.save(auditLog);
-
-                await queryRunner.commitTransaction();
-                return { success: true, message: 'Payment attempt rejected, order cancelled, and inventory restored.' };
-            } catch (err: any) {
-                await queryRunner.rollbackTransaction();
-                throw err;
-            } finally {
-                await queryRunner.release();
-            }
+            return this.rejectPaymentAttempt(payment, reason, adminUserId, options.externalRefundReference);
         }
 
         throw new BadRequestException(`Invalid action: ${action}`);
+    }
+
+    /**
+     * Rejects a payment attempt and, if its order is still waiting for this payment, cancels the
+     * order and returns its stock and coupon use.
+     *
+     * Money safety:
+     * - a PAID attempt is never rejected (that would hide captured money); it is refunded instead;
+     * - if the gateway reports the attempt as charged (e.g. held for an amount mismatch), the admin
+     *   must first refund the customer in the gateway's merchant panel and pass that refund's
+     *   reference, which is kept on the payment and in the audit log;
+     * - if the gateway cannot be asked, nothing changes: the admin retries or keeps it on HOLD.
+     *
+     * Locks the order before the payment, the same order the confirmation flow uses, so the two
+     * cannot deadlock.
+     */
+    private async rejectPaymentAttempt(
+        payment: Payments,
+        reason: string,
+        adminUserId: string,
+        externalRefundReference?: string
+    ): Promise<{ success: boolean; message: string }> {
+        this.assertRejectable(payment);
+
+        const refundRef = externalRefundReference?.trim() || null;
+        const captured = await this.findCapturedGatewayCharge(payment);
+        if (captured && !refundRef) {
+            throw new ConflictException(
+                `The gateway shows the customer was charged ${captured.amount} ${captured.currency} for this attempt. ` +
+                    `Refund it in the gateway's merchant panel, then reject again with the refund reference, or keep the payment on HOLD.`
+            );
+        }
+
+        const queryRunner = this.dataSource.createQueryRunner();
+        await queryRunner.connect();
+        await queryRunner.startTransaction();
+        try {
+            const lockedOrder = await queryRunner.manager.findOne(Orders, {
+                where: { id: payment.orderId },
+                relations: ['orderSummaries'],
+                lock: { mode: 'pessimistic_write' }
+            });
+            const lockedPayment = await queryRunner.manager.findOne(Payments, {
+                where: { id: payment.id },
+                lock: { mode: 'pessimistic_write' }
+            });
+            if (!lockedPayment) throw new NotFoundException('Payment not found');
+            // A webhook may have confirmed it while the gateway was being queried.
+            this.assertRejectable(lockedPayment);
+
+            const previousState = lockedPayment.status;
+            lockedPayment.status = PaymentAttemptStatus.FAILED;
+            lockedPayment.failureCode = captured ? 'ADMIN_REJECTED_REFUNDED_EXTERNALLY' : 'ADMIN_REJECTED';
+            lockedPayment.failureReason = captured
+                ? `${reason} | Charged ${captured.amount} ${captured.currency}, refunded externally (ref: ${refundRef})`
+                : reason;
+            lockedPayment.needsAdminReview = false;
+            await queryRunner.manager.save(lockedPayment);
+
+            // Only an order that is still waiting for this payment is cancelled. One that is paid by
+            // another attempt, already dispatched, or already closed keeps its status and stock.
+            const awaitingPayment =
+                lockedOrder &&
+                lockedOrder.paymentStatus !== PaymentStatus.PAID &&
+                (lockedOrder.status === OrderStatus.PENDING || lockedOrder.status === OrderStatus.ORDER_PLACED);
+
+            if (lockedOrder && awaitingPayment) {
+                await releaseOrderStock(queryRunner.manager, lockedOrder.orderSummaries || []);
+                await releaseCouponUsage(queryRunner.manager, lockedOrder.orderId);
+
+                lockedOrder.status = OrderStatus.CANCELLED;
+                lockedOrder.paymentStatus = PaymentStatus.FAILED;
+                lockedOrder.statusHistory = [
+                    ...(lockedOrder.statusHistory || []),
+                    {
+                        status: OrderStatus.CANCELLED,
+                        timestamp: new Date().toISOString(),
+                        updatedBy: 'admin',
+                        note: `Payment rejected by admin: ${reason}`,
+                    },
+                ];
+                await queryRunner.manager.save(lockedOrder);
+            }
+
+            const auditLog = queryRunner.manager.create(PaymentAuditLogs, {
+                paymentId: lockedPayment.id,
+                action: 'ADMIN_PAYMENT_REJECT',
+                actorId: adminUserId,
+                actorRole: 'admin',
+                previousState,
+                newState: PaymentAttemptStatus.FAILED,
+                reason,
+                metadata: {
+                    tranId: lockedPayment.tranId,
+                    gatewayCharged: captured ? { amount: captured.amount, currency: captured.currency } : null,
+                    externalRefundReference: refundRef,
+                    orderCancelled: Boolean(lockedOrder && awaitingPayment)
+                }
+            });
+            await queryRunner.manager.save(auditLog);
+
+            await queryRunner.commitTransaction();
+            return {
+                success: true,
+                message: awaitingPayment
+                    ? 'Payment attempt rejected, order cancelled, and inventory restored.'
+                    : 'Payment attempt rejected. The order was not waiting for this payment, so it was left unchanged.'
+            };
+        } catch (err) {
+            await queryRunner.rollbackTransaction();
+            throw err;
+        } finally {
+            await queryRunner.release();
+        }
+    }
+
+    private assertRejectable(payment: Payments): void {
+        if (payment.status === PaymentAttemptStatus.PAID) {
+            throw new BadRequestException(
+                'This payment is confirmed as paid and cannot be rejected. Issue a refund instead.'
+            );
+        }
+        if (!PaymentStateMachine.canTransition(payment.status, PaymentAttemptStatus.FAILED)) {
+            throw new BadRequestException(`A payment in "${payment.status}" state cannot be rejected.`);
+        }
+    }
+
+    /**
+     * Asks the gateway whether this attempt actually took the customer's money.
+     * Returns the charge, null when nothing was charged, and throws when the gateway can't answer,
+     * because "unknown" must never be treated as "not charged".
+     */
+    private async findCapturedGatewayCharge(
+        payment: Payments
+    ): Promise<{ amount: string; currency: string } | null> {
+        if (!payment.tranId) return null;
+
+        try {
+            if (payment.gateway === PaymentGateway.SSLCOMMERZ) {
+                const res = await this.sslcommerzService.queryTransaction(payment.tranId);
+                if (!res || (res.APIConnect && res.APIConnect !== 'DONE')) {
+                    throw new Error(`SSLCommerz query not completed (${res?.APIConnect ?? 'no response'})`);
+                }
+                const charge = (res.element || []).find((e) => e.status === 'VALID' || e.status === 'VALIDATED');
+                return charge
+                    ? { amount: String(charge.amount ?? payment.amount), currency: charge.currency || payment.currency }
+                    : null;
+            }
+
+            if (payment.gateway === PaymentGateway.STRIPE && payment.tranId.startsWith('pi_')) {
+                if (!this.stripe) throw new Error('Stripe is not configured');
+                const intent = await this.stripe.paymentIntents.retrieve(payment.tranId);
+                const received = intent.amount_received || 0;
+                return intent.status === 'succeeded' || received > 0
+                    ? { amount: (received / 100).toFixed(2), currency: intent.currency.toUpperCase() }
+                    : null;
+            }
+        } catch (error: any) {
+            this.logger.error(`[Admin Reject] Could not verify charge for ${payment.tranId}: ${error?.message}`);
+            throw new ServiceUnavailableException(
+                'Could not confirm with the payment gateway whether the customer was charged. Try again, or keep the payment on HOLD.'
+            );
+        }
+
+        return null;
     }
 
     /**
