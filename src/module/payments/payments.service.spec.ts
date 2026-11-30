@@ -1257,9 +1257,12 @@ describe('PaymentsService - Payment Retry & Expiry', () => {
                 element: [{ status: 'VALID', amount: '1000.00', currency: 'BDT' }],
             });
 
-            await expect(service.adminReviewAction('pay-1', 'REJECT', 'amount mismatch', 'admin-1')).rejects.toThrow(
-                ConflictException
-            );
+            const error = await service.adminReviewAction('pay-1', 'REJECT', 'amount mismatch', 'admin-1').catch((e) => e);
+            expect(error).toBeInstanceOf(ConflictException);
+            expect(error.getResponse()).toMatchObject({
+                code: 'GATEWAY_CHARGED_REFUND_REFERENCE_REQUIRED',
+                charged: { amount: '1000.00', currency: 'BDT' },
+            });
             expect(mockQueryRunner.startTransaction).not.toHaveBeenCalled();
             expect(releaseStock).not.toHaveBeenCalled();
         });

@@ -33,6 +33,7 @@ import { SslcommerzService } from './services/sslcommerz.service';
 import { PaidOrderApplier } from './services/paid-order-applier.service';
 import { getPaymentStartBlocker } from './utils/paid-order.policy';
 import { PaymentStateMachine } from './utils/payment-state-machine';
+import { computeRefundBalance } from './utils/refund-balance';
 import { findOrderLines, releaseOrderStock, reserveOrderStock } from '../order/stock/order-stock';
 import { couponUsageOwner, releaseCouponUsage, reclaimCouponUsage } from '../coupon/coupon-usage.ledger';
 import { PaymentConfirmationService } from './services/payment-confirmation.service';
@@ -987,7 +988,8 @@ export class PaymentsService {
         }
 
         return ResponseUtils.successResponseHandler(200, 'Payments retrieved successfully', 'data', {
-            data: items,
+            // refundBalance: the server's refund position, so the admin panel never computes money itself
+            data: items.map((p) => ({ ...p, refundBalance: computeRefundBalance(p, p.refunds || []) })),
             total,
             pageCount: Math.ceil(total / limit),
             page,
@@ -1170,21 +1172,19 @@ export class PaymentsService {
                 );
             }
 
-            // 5. Enforce mathematical invariant: Sum(SUCCEEDED) + new amount <= payment.amount
-            const totalAlreadyRefunded = existingRefunds
-                .filter((r) => r.status === RefundStatus.SUCCEEDED)
-                .reduce((sum, r) => sum + Number(r.amount || 0), 0);
-
-            const remainingRefundable = Math.max(0, Number(lockedPayment.amount || 0) - totalAlreadyRefunded);
+            // 5. Enforce the invariant refunded + in flight + new amount <= captured, in integer minor units
             const requestedRefundAmount = Number(amount);
-
-            if (isNaN(requestedRefundAmount) || requestedRefundAmount <= 0) {
+            if (!Number.isFinite(requestedRefundAmount) || requestedRefundAmount <= 0) {
                 throw new BadRequestException('Refund amount must be a positive number.');
             }
-
-            if (requestedRefundAmount > remainingRefundable) {
+            const balance = computeRefundBalance(lockedPayment, existingRefunds);
+            const currency = lockedPayment.currency || 'BDT';
+            const requestedMinor = CurrencyUtils.toMinorUnitsBigInt(requestedRefundAmount.toFixed(2), currency);
+            const refundableMinor =
+                Number(balance.refundableAmount) > 0 ? CurrencyUtils.toMinorUnitsBigInt(balance.refundableAmount, currency) : 0n;
+            if (requestedMinor > refundableMinor) {
                 throw new BadRequestException(
-                    `Requested refund amount (${requestedRefundAmount.toFixed(2)}) exceeds remaining refundable balance (${remainingRefundable.toFixed(2)}).`
+                    `Requested refund amount (${requestedRefundAmount.toFixed(2)}) exceeds remaining refundable balance (${balance.refundableAmount}).`
                 );
             }
 
@@ -1223,7 +1223,7 @@ export class PaymentsService {
                 reason,
                 metadata: {
                     requestedAmount: requestedRefundAmount,
-                    remainingRefundable,
+                    remainingRefundable: balance.refundableAmount,
                     paymentTranId: lockedPayment.tranId
                 }
             });
@@ -1572,10 +1572,15 @@ export class PaymentsService {
         const refundRef = externalRefundReference?.trim() || null;
         const captured = await this.findCapturedGatewayCharge(payment);
         if (captured && !refundRef) {
-            throw new ConflictException(
-                `The gateway shows the customer was charged ${captured.amount} ${captured.currency} for this attempt. ` +
-                    `Refund it in the gateway's merchant panel, then reject again with the refund reference, or keep the payment on HOLD.`
-            );
+            // Machine-readable so the admin panel can ask for the refund reference instead of parsing text
+            throw new ConflictException({
+                statusCode: 409,
+                code: 'GATEWAY_CHARGED_REFUND_REFERENCE_REQUIRED',
+                message:
+                    `The gateway shows the customer was charged ${captured.amount} ${captured.currency} for this attempt. ` +
+                    `Refund it in the gateway's merchant panel, then reject again with the refund reference, or keep the payment on HOLD.`,
+                charged: captured,
+            });
         }
 
         const queryRunner = this.dataSource.createQueryRunner();
