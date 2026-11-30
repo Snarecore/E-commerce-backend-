@@ -109,4 +109,42 @@ describe('AdminPermissionService', () => {
         await expect(service.assertCanDeleteUser('u', 'c')).resolves.toBeUndefined();
         await expect(service.assertCanDeleteUser('u', 'a')).rejects.toThrow(ForbiddenException);
     });
+
+    describe('admins with more access than the actor', () => {
+        const rows = (): Row[] => [
+            { id: 'owner', role: Role.ADMIN, permissions: null },
+            { id: 'mgr', role: Role.ADMIN, permissions: ['role_management:update', 'admins:delete', 'orders:read'] },
+            { id: 'peer', role: Role.ADMIN, permissions: ['orders:read', 'payments:update'] },
+            { id: 'junior', role: Role.ADMIN, permissions: ['orders:read'] },
+        ];
+
+        it('stops a restricted admin from stripping an unrestricted admin', async () => {
+            const { service, update } = makeService(rows());
+            await expect(service.updateAdminPermissions('mgr', 'owner', [])).rejects.toThrow(ForbiddenException);
+            expect(update).not.toHaveBeenCalled();
+        });
+
+        it('stops a restricted admin from editing an admin holding keys they lack', async () => {
+            const { service, update } = makeService(rows());
+            await expect(service.updateAdminPermissions('mgr', 'peer', ['orders:read'])).rejects.toThrow(
+                ForbiddenException
+            );
+            expect(update).not.toHaveBeenCalled();
+        });
+
+        it('still lets a restricted admin manage an admin within their own access', async () => {
+            const { service, update } = makeService(rows());
+            await expect(service.updateAdminPermissions('mgr', 'junior', [])).resolves.toBeDefined();
+            expect(update).toHaveBeenCalled();
+            await expect(service.assertCanDeleteUser('mgr', 'junior')).resolves.toBeUndefined();
+        });
+
+        it('stops a restricted admin from deleting the owner or a broader peer, and anyone from deleting themselves', async () => {
+            const { service } = makeService(rows());
+            await expect(service.assertCanDeleteUser('mgr', 'owner')).rejects.toThrow(ForbiddenException);
+            await expect(service.assertCanDeleteUser('mgr', 'peer')).rejects.toThrow(ForbiddenException);
+            await expect(service.assertCanDeleteUser('owner', 'owner')).rejects.toThrow(ForbiddenException);
+            await expect(service.assertCanDeleteUser('owner', 'mgr')).resolves.toBeUndefined();
+        });
+    });
 });

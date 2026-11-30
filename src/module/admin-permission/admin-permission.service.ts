@@ -107,7 +107,9 @@ export class AdminPermissionService {
     /**
      * Sets an admin's permission set. Guards against privilege escalation:
      * - nobody changes their own access (no self-promotion, no accidental self-lockout);
-     * - a restricted admin can only grant keys they hold, and cannot make anyone unrestricted.
+     * - a restricted admin can only grant keys they hold, and cannot make anyone unrestricted;
+     * - a restricted admin cannot touch an admin who has more access than they do (no lockout
+     *   of the owner by a junior admin).
      */
     async updateAdminPermissions(actorId: string, targetId: string, permissions: string[] | null) {
         if (actorId === targetId) {
@@ -130,6 +132,7 @@ export class AdminPermissionService {
         }
 
         const actorGrants = await this.getPermissions(actorId);
+        this.assertCanManageAdmin(actorGrants, target.permissions ?? null);
         if (actorGrants !== null) {
             if (next === null) {
                 throw new ForbiddenException(
@@ -160,12 +163,43 @@ export class AdminPermissionService {
     async assertCanDeleteUser(actorId: string, targetId: string): Promise<void> {
         const target = await this.dataSource
             .getRepository(User)
-            .findOne({ where: { id: targetId }, select: ['id', 'role'] });
+            .createQueryBuilder('u')
+            .select(['u.id', 'u.role'])
+            .addSelect('u.permissions')
+            .where('u.id = :id', { id: targetId })
+            .getOne();
         if (!target) return; // the service reports not-found
         await this.assertPermission(
             actorId,
             target.role === Role.ADMIN ? 'admins:delete' : 'users:delete'
         );
+        if (target.role === Role.ADMIN) {
+            if (actorId === targetId) {
+                throw new ForbiddenException('You cannot delete your own admin account.');
+            }
+            this.assertCanManageAdmin(await this.getPermissions(actorId), target.permissions ?? null);
+        }
+    }
+
+    /**
+     * A restricted admin may only manage admins whose access is within their own: never an
+     * unrestricted admin, and never one holding a key the actor lacks. Unrestricted admins may
+     * manage anyone.
+     */
+    private assertCanManageAdmin(
+        actorGrants: ReadonlySet<string> | null,
+        targetPermissions: string[] | null
+    ): void {
+        if (actorGrants === null) return;
+        if (targetPermissions === null) {
+            throw new ForbiddenException('Only an unrestricted admin can manage an unrestricted admin.');
+        }
+        const beyond = targetPermissions.filter((k) => isKnownPermission(k) && !actorGrants.has(k));
+        if (beyond.length) {
+            throw new ForbiddenException(
+                `You cannot manage an admin who has access you do not have: ${beyond.join(', ')}`
+            );
+        }
     }
 
     evict(userId: string): void {
