@@ -612,4 +612,25 @@ export class PaymentConfirmationService {
             this.logger.error(`[Handle Cancelled Attempt Error] ${err?.message}`);
         }
     }
+
+    /**
+     * The order id the storefront knows (human orderId, else the order uuid) for a gateway
+     * transaction id, or null when the transaction is unknown. Read-only; used to build browser
+     * redirects when confirmation could not finish, so the customer lands on their order rather
+     * than on a payment UUID the order page cannot resolve.
+     */
+    async resolveOrderRefForTranId(tranId: string): Promise<string | null> {
+        if (!tranId) return null;
+        try {
+            const payment = await this.dataSource.getRepository(Payments).findOne({
+                where: { tranId },
+                relations: ['order'],
+            });
+            if (!payment) return null;
+            return payment.order?.orderId || payment.orderId || null;
+        } catch (err: any) {
+            this.logger.error(`[Resolve Order For Tran] ${err?.message}`);
+            return null;
+        }
+    }
 }

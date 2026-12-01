@@ -142,10 +142,22 @@ export class PaymentsController {
                 body
             );
 
-            const targetOrderId = result.humanOrderId || result.orderId || tranId;
-            res.redirect(303, `${frontendUrl}/order-confirmation/${targetOrderId}?payment=success`);
+            const targetOrderId =
+                result.humanOrderId || result.orderId || (await this.paymentConfirmationService.resolveOrderRefForTranId(tranId));
+            if (!targetOrderId) {
+                res.redirect(303, `${frontendUrl}/cart?error=payment_processing_or_review`);
+                return;
+            }
+            res.redirect(303, `${frontendUrl}/order-confirmation/${encodeURIComponent(targetOrderId)}?payment=success`);
         } catch {
-            res.redirect(303, `${frontendUrl}/order-confirmation/${tranId}?payment=processing_or_review`);
+            // Confirmation could not finish (held for review, gateway timeout, ...). The webhook and
+            // reconciliation finish it later; send the customer to their order, never to the tranId.
+            const orderRef = await this.paymentConfirmationService.resolveOrderRefForTranId(tranId);
+            if (orderRef) {
+                res.redirect(303, `${frontendUrl}/order-confirmation/${encodeURIComponent(orderRef)}?payment=processing_or_review`);
+            } else {
+                res.redirect(303, `${frontendUrl}/cart?error=payment_processing_or_review`);
+            }
         }
     }
 
@@ -160,7 +172,7 @@ export class PaymentsController {
     ): Promise<void> {
         const tranId = body?.tran_id;
         const frontendUrl = this.getFrontendBaseUrl(body?.value_a);
-        let targetId = tranId || '';
+        let targetId: string = tranId || '';
 
         if (tranId) {
             const failResult = await this.paymentConfirmationService.handleFailedAttempt(
@@ -175,7 +187,14 @@ export class PaymentsController {
             }
         }
 
-        res.redirect(303, `${frontendUrl}/order-confirmation/${targetId}?payment=failed`);
+        if (targetId === tranId) {
+            targetId = (await this.paymentConfirmationService.resolveOrderRefForTranId(tranId)) || '';
+        }
+        if (!targetId) {
+            res.redirect(303, `${frontendUrl}/cart?error=payment_failed`);
+            return;
+        }
+        res.redirect(303, `${frontendUrl}/order-confirmation/${encodeURIComponent(targetId)}?payment=failed`);
     }
 
     /**
@@ -189,7 +208,7 @@ export class PaymentsController {
     ): Promise<void> {
         const tranId = body?.tran_id;
         const frontendUrl = this.getFrontendBaseUrl(body?.value_a);
-        let targetId = tranId || '';
+        let targetId: string = tranId || '';
 
         if (tranId) {
             const cancelResult = await this.paymentConfirmationService.handleCancelledAttempt(
@@ -204,7 +223,14 @@ export class PaymentsController {
             }
         }
 
-        res.redirect(303, `${frontendUrl}/order-confirmation/${targetId}?payment=cancelled`);
+        if (targetId === tranId) {
+            targetId = (await this.paymentConfirmationService.resolveOrderRefForTranId(tranId)) || '';
+        }
+        if (!targetId) {
+            res.redirect(303, `${frontendUrl}/cart?error=payment_cancelled`);
+            return;
+        }
+        res.redirect(303, `${frontendUrl}/order-confirmation/${encodeURIComponent(targetId)}?payment=cancelled`);
     }
 
     /**
