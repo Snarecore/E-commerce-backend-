@@ -33,6 +33,14 @@ export class User extends AbstractEntity {
 	@Column({ type: 'int', nullable: false, default: 0, select: false })
 	resetAttempts: number;
 
+	/** Consecutive wrong passwords since the last successful login or lockout. */
+	@Column({ type: 'int', nullable: false, default: 0, select: false })
+	failedLoginAttempts: number;
+
+	/** Password login is refused until this time (brute-force lockout). Null when not locked. */
+	@Column({ type: 'timestamp', nullable: true, select: false })
+	lockedUntil: Date | null;
+
 	/**
 	 * When the owner proved control of this email (Google sign-in, or a reset code sent to it).
 	 * Null for accounts created from an unverified email (registration, guest checkout claim):

@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, HttpException, HttpStatus, Injectable, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { UserRepository } from '../user/user.repository';
+import { ACCOUNT_LOCKED_CODE, accountLockedMessage, lockSecondsLeft, lockoutMinutes, maxFailedLogins } from './login-lockout.policy';
 import { RegisterDto } from './dto/register.dto';
 import { ApiResponse, ResponseUtils } from '../../utils/response.utils';
 import { User } from '../user/entities/user.entity';
@@ -20,7 +21,14 @@ import { EmailService } from '../email-service/email-sender.service';
 import { ResetPasswordDto } from './dto/reset-password.dto';
 import { SesEmailService } from '../../common/ses/ses-email.service';
 import { Role } from '../../enums/role.enum';
-import { clearSessionCookies, readRefreshCookie, setSessionCookies } from '../../utils/cookie-config';
+import {
+	clearSessionCookies,
+	isAdminRole,
+	readRefreshCookie,
+	readRefreshTokenWithSource,
+	setSessionCookies,
+	tokensForResponseBody,
+} from '../../utils/cookie-config';
 import { ensureFirebaseAdmin } from '../../utils/firebase-admin.util';
 import { getAuth, DecodedIdToken } from 'firebase-admin/auth';
 import { ConfigService } from '@nestjs/config';
@@ -72,7 +80,7 @@ export class AuthService {
 
 		const user = await this.userRepository.findOneByQueryRelation(
 			{ email: dto.email },
-			{ select: ['id', 'name', 'email', 'password', 'role'] }
+			{ select: ['id', 'name', 'email', 'password', 'role', 'failedLoginAttempts', 'lockedUntil'] }
 		);
 		if (!user) {
 			this.auditLogService.createAsyncLog({
@@ -99,8 +107,16 @@ export class AuthService {
 			await verifyPassword(dto.password, DUMMY_PASSWORD_HASH);
 			throw new UnauthorizedException(INVALID_CREDENTIALS_MESSAGE);
 		}
+		// Locked accounts are refused before the password is checked, so guessing cannot continue.
+		const secondsLocked = lockSecondsLeft(user.lockedUntil);
+		if (secondsLocked > 0) {
+			this.logLoginFailure(user, dto.email, 'Account locked', ipAddress, userAgent);
+			throw this.accountLockedError(secondsLocked);
+		}
+
 		const isPasswordValid = await verifyPassword(dto.password, user.password);
 		if (!isPasswordValid) {
+			const lockedNow = await this.recordFailedLogin(user.id);
 			this.auditLogService.createAsyncLog({
 				actorId: user.id,
 				actorName: user.name,
@@ -118,10 +134,15 @@ export class AuthService {
 				changes: {
 					type: 'SNAPSHOT',
 					before: null,
-					after: { attemptedEmail: dto.email, reason: 'Incorrect password' }
+					after: { attemptedEmail: dto.email, reason: lockedNow ? 'Incorrect password; account locked' : 'Incorrect password' }
 				}
 			});
+			if (lockedNow) throw this.accountLockedError(lockoutMinutes() * 60);
 			throw new UnauthorizedException(INVALID_CREDENTIALS_MESSAGE);
+		}
+
+		if (Number(user.failedLoginAttempts) > 0 || user.lockedUntil) {
+			await this.userRepository.update(user.id, { failedLoginAttempts: 0, lockedUntil: null });
 		}
 
 		this.auditLogService.createAsyncLog({
@@ -149,8 +170,66 @@ export class AuthService {
 
 		return ResponseUtils.successResponseHandler(HttpStatus.OK, 'Login successful.', 'data', {
 			user: this.toSessionUser(user),
-			accessToken: tokens.accessToken,
-			refreshToken: tokens.refreshToken,
+			...tokensForResponseBody(user.role, tokens),
+		});
+	}
+
+	/**
+	 * Counts one wrong password; on reaching the limit locks the account and resets the counter.
+	 * One atomic UPDATE (lockedUntil is assigned first so it reads the old counter), so parallel
+	 * guesses cannot slip past the limit. Returns true when this failure locked the account.
+	 */
+	private async recordFailedLogin(userId: string): Promise<boolean> {
+		const max = maxFailedLogins();
+		const until = new Date(Date.now() + lockoutMinutes() * 60 * 1000);
+		await this.userRepository
+			.createQueryBuilder()
+			.update(User)
+			.set({
+				lockedUntil: () => 'IF(`failedLoginAttempts` + 1 >= :max, :until, `lockedUntil`)',
+				failedLoginAttempts: () => 'IF(`failedLoginAttempts` + 1 >= :max, 0, `failedLoginAttempts` + 1)',
+			})
+			.where('id = :id', { id: userId })
+			.setParameters({ max, until })
+			.execute();
+		const after = await this.userRepository.findOneByQueryRelation({ id: userId }, { select: ['id', 'lockedUntil'] });
+		return lockSecondsLeft(after?.lockedUntil) > 0;
+	}
+
+	private accountLockedError(secondsLeft: number): HttpException {
+		return new HttpException(
+			{
+				statusCode: HttpStatus.TOO_MANY_REQUESTS,
+				code: ACCOUNT_LOCKED_CODE,
+				message: accountLockedMessage(secondsLeft),
+				retryAfterSeconds: secondsLeft,
+			},
+			HttpStatus.TOO_MANY_REQUESTS
+		);
+	}
+
+	private logLoginFailure(
+		user: Pick<User, 'id' | 'name' | 'email' | 'role'>,
+		attemptedEmail: string,
+		reason: string,
+		ipAddress: string | null,
+		userAgent: string | null
+	): void {
+		this.auditLogService.createAsyncLog({
+			actorId: user.id,
+			actorName: user.name,
+			actorEmail: user.email,
+			actorRole: user.role,
+			action: AuditAction.AUTH_LOGIN_FAILED,
+			module: AuditModule.AUTH,
+			targetId: user.id,
+			targetType: AuditTargetType.USER,
+			status: 'FAILED',
+			ipAddress,
+			userAgent,
+			httpMethod: 'POST',
+			route: '/api/v1/auth/login',
+			changes: { type: 'SNAPSHOT', before: null, after: { attemptedEmail, reason } }
 		});
 	}
 
@@ -253,8 +332,7 @@ export class AuthService {
 
 		return ResponseUtils.successResponseHandler(HttpStatus.OK, 'Google login successful.', 'data', {
 			user: this.toSessionUser(user),
-			accessToken: tokens.accessToken,
-			refreshToken: tokens.refreshToken,
+			...tokensForResponseBody(user.role, tokens),
 			// Tells the client to explain that the old password no longer works
 			passwordReset: securedUnverifiedAccount,
 		});
@@ -391,16 +469,24 @@ export class AuthService {
 	}
 
 	async refreshToken(req: Request, res: Response) {
-		const rawRefreshToken = readRefreshCookie(req);
-		if (!rawRefreshToken) {
+		const presented = readRefreshTokenWithSource(req);
+		if (!presented) {
 			throw new UnauthorizedException('Refresh token not found.');
 		}
+		const rawRefreshToken = presented.token;
 
 		const result = await this.authSessionService.rotateSession(
 			rawRefreshToken,
 			async (userId) => {
 				const user = await this.userRepository.findOneByQuery({ id: userId });
-				return user && !user.isDeleted ? this.toSessionUser(user) : null;
+				if (!user || user.isDeleted) return null;
+				// Admin refresh tokens are accepted only from the httpOnly cookie. A token sent in the
+				// body or a header could only have been read by script, so it is refused (before the
+				// session is touched).
+				if (isAdminRole(user.role) && presented.source !== 'cookie') {
+					throw new UnauthorizedException('Admin sessions refresh only with the session cookie.');
+				}
+				return this.toSessionUser(user);
 			},
 			this.extractClientInfo(req)
 		);
@@ -418,8 +504,7 @@ export class AuthService {
 
 		return ResponseUtils.successResponseHandler(HttpStatus.OK, 'Session refreshed.', 'data', {
 			user: user ? this.toSessionUser(user) : null,
-			accessToken,
-			refreshToken,
+			...tokensForResponseBody(user?.role, { accessToken, refreshToken }),
 		});
 	}
 
@@ -553,6 +638,9 @@ export class AuthService {
 			resetTokenExpiry: null as any,
 			resetAttempts: 0,
 			password: hashedPassword,
+			// Proving control of the inbox also lifts a brute-force lockout
+			failedLoginAttempts: 0,
+			lockedUntil: null,
 			// The reset code reached this inbox, which proves the person controls the email
 			emailVerifiedAt: new Date()
 		});
