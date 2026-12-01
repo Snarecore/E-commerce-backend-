@@ -19,6 +19,7 @@ import { GUEST_ORDER_TOKEN_HEADER } from './utils/order-access.policy';
 import { PermissionModule, RequirePermission } from '../../decorators/permission.decorator';
 import { CancelOrderDto } from './dto/cancel-order.dto';
 import { OrderStatus } from '../../enums/order-status.enum';
+import { getClientIp } from '../../utils/request-ip.util';
 
 @PermissionModule('orders')
 @Controller({ path: 'orders', version: CONFIG.API_VERSION })
@@ -44,7 +45,7 @@ export class OrdersController {
 		@Body() dto: CreateOrdersDto,
 		@Req() req: Request
 	): Promise<ApiResponse<OrdersInterface>> {
-		return await this.service.create(dto, (req.user as any)?.id ?? null);
+		return await this.service.create(dto, (req.user as any)?.id ?? null, { clientIp: getClientIp(req) });
 	}
 
 	@UseGuards(JwtAuthGuard, RolesGuard)

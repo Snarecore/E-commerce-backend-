@@ -1,4 +1,6 @@
 import { ProductPricingResolver } from "../../utils/pricing.engine";
+import { chargeForClientZone } from '../../configs/delivery-zones';
+import { capCouponDiscount } from '../../utils/order-floor.util';
 import { MegaDiscount } from "../setting/mega-discount/entities/mega-discount.entity";
 import { SINGLETON_MEGA_DISCOUNT_ID } from "../setting/mega-discount/mega-discount.repository";
 import { InjectDataSource } from "@nestjs/typeorm";
@@ -15,6 +17,8 @@ import { CreateCouponDto } from './dto/create-coupon.dto';
 import { UpdateCouponDto } from './dto/update-coupon.dto';
 import { ValidateCouponDto } from './dto/validate-coupon.dto';
 import { CouponDiscountType } from '../../enums/coupon.enum';
+import { normalizeBDPhone } from '../../utils/phone-normalizer.util';
+import { EntityManager } from 'typeorm';
 
 @Injectable()
 export class CouponService {
@@ -24,6 +28,31 @@ export class CouponService {
         private readonly productRepository: ProductRepository,
         @InjectDataSource() private readonly dataSource: DataSource
     ) {}
+
+    /** Canonical BD phone (as stored on coupon usages), or null when absent/invalid. */
+    private static canonicalPhone(raw: string | null | undefined): string | null {
+        if (!raw || !String(raw).trim()) return null;
+        try {
+            return normalizeBDPhone(String(raw)) || null;
+        } catch {
+            return null;
+        }
+    }
+
+    /** Prior uses of a coupon by this customer: the signed-in user OR the phone number. */
+    static async countPriorUsage(manager: EntityManager, couponId: string, userId: string | null, phone: string | null): Promise<number> {
+        const qb = manager.createQueryBuilder(CouponUsage, 'usage').where('usage.couponId = :couponId', { couponId });
+        if (userId && phone) {
+            qb.andWhere('(usage.userId = :userId OR usage.phone = :phone)', { userId, phone });
+        } else if (userId) {
+            qb.andWhere('usage.userId = :userId', { userId });
+        } else if (phone) {
+            qb.andWhere('usage.phone = :phone', { phone });
+        } else {
+            return 0;
+        }
+        return qb.getCount();
+    }
 
     private roundTwoDecimals(num: number): number {
         return Math.round((num + Number.EPSILON) * 100) / 100;
@@ -39,9 +68,10 @@ export class CouponService {
         } else if (coupon.discountType === CouponDiscountType.FIXED_AMOUNT) {
             discount = Math.min(Number(coupon.discountValue || 0), subtotal);
         } else if (coupon.discountType === CouponDiscountType.FREE_SHIPPING) {
-            discount = deliveryCharge;
+            return this.roundTwoDecimals(deliveryCharge);
         }
-        return this.roundTwoDecimals(discount);
+        // Floor price: a coupon never takes the merchandise total below the configured minimum share.
+        return capCouponDiscount(subtotal, discount);
     }
 
     async calculateCouponPreview(dto: ValidateCouponDto, userId?: string): Promise<ApiResponse<any>> {
@@ -95,17 +125,20 @@ export class CouponService {
             );
         }
 
-        if (userId && coupon.userUsageLimit && coupon.userUsageLimit > 0) {
-            const userUsages = await this.couponUsageRepository.count({
-                couponId: coupon.id,
-                userId: userId
-            });
-            if (userUsages >= coupon.userUsageLimit) {
-                throw new HttpException('You have reached your maximum usage limit for this coupon.', HttpStatus.BAD_REQUEST);
+        // Same per-customer rule as order create (signed-in user OR phone), so a guest is told now
+        // rather than at "Place Order" when the coupon was already used with this phone.
+        if (coupon.userUsageLimit && coupon.userUsageLimit > 0) {
+            const phone = CouponService.canonicalPhone(dto.phone);
+            if (userId || phone) {
+                const used = await CouponService.countPriorUsage(this.dataSource.manager, coupon.id, userId ?? null, phone);
+                if (used >= coupon.userUsageLimit) {
+                    throw new HttpException('You have reached your maximum usage limit for this coupon.', HttpStatus.BAD_REQUEST);
+                }
             }
         }
 
-        const deliveryCharge = (dto.deliveryZone || '').toLowerCase().includes('dhaka') ? 60 : 120;
+        // Only an exact zone id or district gets the inside-Dhaka fee (no substring matching).
+        const deliveryCharge = chargeForClientZone(dto.deliveryZone);
         const discountAmount = this.evaluateCouponDiscount(coupon, serverSubtotal, deliveryCharge);
         const finalTotal = this.roundTwoDecimals(Math.max(0, serverSubtotal + deliveryCharge - discountAmount));
 
@@ -164,18 +197,7 @@ export class CouponService {
 
         // 2. Locked User & Phone Usage Check (Phone-bound concurrency protection)
         if (coupon.userUsageLimit && coupon.userUsageLimit > 0) {
-            const usageQb = queryRunner.manager.createQueryBuilder(CouponUsage, 'usage')
-                .where('usage.couponId = :couponId', { couponId: coupon.id });
-
-            if (userId && phone) {
-                usageQb.andWhere('(usage.userId = :userId OR usage.phone = :phone)', { userId, phone });
-            } else if (userId) {
-                usageQb.andWhere('usage.userId = :userId', { userId });
-            } else if (phone) {
-                usageQb.andWhere('usage.phone = :phone', { phone });
-            }
-
-            const usageCount = await usageQb.getCount();
+            const usageCount = await CouponService.countPriorUsage(queryRunner.manager, coupon.id, userId, phone || null);
             if (usageCount >= coupon.userUsageLimit) {
                 throw new HttpException('You have reached the maximum usage limit for this coupon.', HttpStatus.CONFLICT);
             }

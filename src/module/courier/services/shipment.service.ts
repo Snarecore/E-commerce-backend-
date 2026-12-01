@@ -21,6 +21,7 @@ import { AuditAction } from '../../audit-log/constants/audit-action.enum';
 import { AuditModule } from '../../audit-log/constants/audit-module.enum';
 import { AuditTargetType } from '../../audit-log/constants/audit-target-type.enum';
 import { resolvePagination } from '../../../utils/pagination.util';
+import { shipmentPaymentBlock } from '../../order/utils/ship-guard.policy';
 import { BlacklistService } from '../../risk/services/blacklist.service';
 
 /** Order states from which a shipment may be booked (pending, placed or processing). */
@@ -160,12 +161,9 @@ export class ShipmentService {
                 HttpStatus.BAD_REQUEST
             );
         }
-        const isCod = (order.paymentMethod || 'COD').toUpperCase() === 'COD';
-        if (order.paymentStatus === PaymentStatus.REVIEW_REQUIRED) {
-            throw new HttpException('Payment is under review. Resolve it before shipping.', HttpStatus.BAD_REQUEST);
-        }
-        if (!isCod && order.paymentStatus !== PaymentStatus.PAID) {
-            throw new HttpException('Online-payment order is not paid yet; it cannot be shipped.', HttpStatus.BAD_REQUEST);
+        const paymentBlock = shipmentPaymentBlock(order);
+        if (paymentBlock) {
+            throw new HttpException(paymentBlock, HttpStatus.BAD_REQUEST);
         }
     }
 

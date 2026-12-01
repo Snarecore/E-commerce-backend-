@@ -3,7 +3,7 @@ import { HttpException, HttpStatus, Injectable, Logger, OnModuleInit, Optional }
 import { ConfigService } from '@nestjs/config';
 import { ResponseUtils, ApiResponse } from '../../utils/response.utils';
 import * as crypto from 'crypto';
-import { Between, DataSource, FindOptionsOrder, In, LessThanOrEqual, MoreThanOrEqual, Like, Not } from 'typeorm';
+import { Between, DataSource, FindOptionsOrder, In, LessThanOrEqual, MoreThanOrEqual, Like, Not, QueryRunner } from 'typeorm';
 import { Shipment } from '../courier/entities/shipment.entity';
 import { CUSTOMER_SHIPMENT_LABELS, ShipmentStatus } from '../courier/enums/shipment-status.enum';
 import { OrdersRepository } from './order.repository';
@@ -95,18 +95,15 @@ const ARCHIVABLE_ORDER_STATUSES = new Set<OrderStatus>([
 import { SocketService } from '../socket/socket.service';
 import { SocketEvent, SOCKET_ROOMS } from '../socket/socket.constants';
 import { BlacklistService } from '../risk/services/blacklist.service';
-import {
-    BlacklistEntity,
-    BlacklistStatusEnum,
-    BlacklistSubjectTypeEnum,
-    BlacklistSeverityEnum
-} from '../risk/entity/blacklist.entity';
 import { EmailService } from '../email-service/email-sender.service';
 import { InventoryEngineService } from '../inventory-engine/services/inventory-engine.service';
 import { StockMovementType, StockReferenceType } from '../../enums/stock-movement.enum';
 import { releaseOrderStock, toReleaseMovements } from './stock/order-stock';
 import { releaseCouponUsage } from '../coupon/coupon-usage.ledger';
 import { PaidOrderApplier } from '../payments/services/paid-order-applier.service';
+import { assertPurchasable, purchaseBlock, RequestedLine } from '../inventory/product/purchasable';
+import { quoteDelivery } from '../../configs/delivery-zones';
+import { isHumanActor, SHIP_TARGET_STATUSES, shipmentPaymentBlock } from './utils/ship-guard.policy';
 
 @Injectable()
 export class OrdersService {
@@ -142,8 +139,9 @@ export class OrdersService {
     async calculateOrderPreview(dto: {
         items?: Array<{ productId?: string; id?: string; product?: string; quantity: number; size?: string }>;
         products?: Array<{ productId?: string; id?: string; product?: string; quantity: number; size?: string }>;
-        shippingAddress?: { city?: string };
+        shippingAddress?: { city?: string; phone?: string };
         city?: string;
+        phone?: string;
         couponCode?: string;
         userId?: string;
     }): Promise<ApiResponse<any>> {
@@ -157,7 +155,9 @@ export class OrdersService {
                     discountAmount: 0,
                     couponCode: null,
                     totalAmount: 0,
-                    items: []
+                    items: [],
+                    canCheckout: false,
+                    unavailableItems: []
                 });
             }
 
@@ -184,11 +184,19 @@ export class OrdersService {
 
             let subtotal = 0;
             const calculatedItems: any[] = [];
+            const unavailableItems: Array<{ productId: string; size?: string; code: string; message: string }> = [];
 
             for (const itemDto of rawItems) {
                 const productId = itemDto.productId || itemDto.id || itemDto.product;
                 const qty = Math.max(1, Number(itemDto.quantity) || 1);
-                const product = productId ? productMap.get(productId) : null;
+                const lineSize = String((itemDto as any).size || (itemDto as any).selectedSize || '').trim();
+                // Same rule order create enforces. A product that is no longer on sale is not priced,
+                // so the preview total never includes something the order step would refuse.
+                const block = purchaseBlock(productId ? productMap.get(productId) : null, [{ size: lineSize }]);
+                if (block) {
+                    unavailableItems.push({ productId: String(productId || ''), size: lineSize || undefined, code: block.code, message: block.message });
+                }
+                const product = block?.code === 'PRODUCT_UNAVAILABLE' ? null : productId ? productMap.get(productId) : null;
 
                 const basePrice = product ? Number(product.price) || 0 : 0;
                 const discountType = product?.discountType;
@@ -205,19 +213,22 @@ export class OrdersService {
 
                 calculatedItems.push({
                     productId: product?.id || productId,
-                    productName: product?.name || 'Product',
-                    productImage: product?.featuredImage || '',
+                    productName: (productId && productMap.get(productId)?.name) || 'Product',
+                    productImage: (productId && productMap.get(productId)?.featuredImage) || '',
                     basePrice,
                     unitPrice,
                     quantity: qty,
                     itemSubtotal: Math.round((itemSubtotal + Number.EPSILON) * 100) / 100,
-                    size: (itemDto as any).size || (itemDto as any).selectedSize || undefined
+                    size: (itemDto as any).size || (itemDto as any).selectedSize || undefined,
+                    purchasable: !block,
+                    unavailableCode: block?.code ?? null,
+                    unavailableReason: block?.message ?? null
                 });
             }
 
-            const cityStr = (dto.shippingAddress?.city || dto.city || '').trim().toLowerCase();
-            const isDhaka = cityStr.includes('dhaka');
-            const deliveryCharge = calculatedItems.length > 0 ? (isDhaka ? 60 : 120) : 0;
+            // Zone from the exact district, never from searching the address text.
+            const delivery = quoteDelivery(dto.shippingAddress?.city || dto.city);
+            const deliveryCharge = calculatedItems.length > 0 ? delivery.charge : 0;
 
             let discountAmount = 0;
             let validatedCouponCode: string | null = null;
@@ -227,7 +238,8 @@ export class OrdersService {
                     const validateRes = await this.couponService.calculateCouponPreview({
                         code: dto.couponCode.trim().toUpperCase(),
                         items: rawItems.map(i => ({ productId: String(i.productId || i.id || i.product || ''), quantity: Number(i.quantity) || 1 })),
-                        deliveryZone: isDhaka ? 'dhaka' : 'outside_dhaka'
+                        deliveryZone: delivery.zone,
+                        phone: dto.shippingAddress?.phone || dto.phone
                     }, dto.userId);
                     const data = validateRes?.data || validateRes;
                     if (data?.valid || data?.discountAmount !== undefined) {
@@ -245,11 +257,16 @@ export class OrdersService {
             const result = {
                 subtotal: subtotalRounded,
                 deliveryCharge,
-                deliveryZone: isDhaka ? 'inside_dhaka' : 'outside_dhaka',
+                deliveryZone: delivery.zone,
+                district: delivery.district,
                 discountAmount,
                 couponCode: validatedCouponCode,
                 totalAmount,
-                items: calculatedItems
+                items: calculatedItems,
+                // False while any line cannot be bought; the storefront should ask the customer to
+                // remove or fix those lines before placing the order.
+                canCheckout: unavailableItems.length === 0,
+                unavailableItems
             };
 
             return ResponseUtils.successResponseHandler(200, 'Order preview calculated successfully.', 'data', result);
@@ -347,8 +364,14 @@ export class OrdersService {
      * @param options.placedByAdminId set when an admin places the order on the customer's behalf
      *        (e.g. converting an abandoned checkout after a phone call). The admin vouches for the
      *        phone number, so checkout OTP is not required; the admin id is logged for audit.
+     * @param options.clientIp the customer's IP (from `getClientIp`), checked against IP blacklist
+     *        entries. Not used for admin-placed orders, where the request IP is the admin's.
      */
-    async create(dto: CreateOrdersDto, userId: string | null, options: { placedByAdminId?: string } = {}): Promise<ApiResponse<OrdersInterface>> {
+    async create(
+        dto: CreateOrdersDto,
+        userId: string | null,
+        options: { placedByAdminId?: string; clientIp?: string | null } = {}
+    ): Promise<ApiResponse<OrdersInterface>> {
         try {
             const customerUserId = await this.resolveCustomerUserId({ userId, ...dto });
             // Pre-validate phone number and check verification policy
@@ -407,7 +430,7 @@ export class OrdersService {
             }
 
             // Aggregate requirements by Product ID and Size (eliminates lost updates and variant drifts)
-            const aggregatedMap = new Map<string, { totalQty: number; sizeMap: Map<string, number> }>();
+            const aggregatedMap = new Map<string, { totalQty: number; sizeMap: Map<string, number>; lines: RequestedLine[] }>();
             for (const itemDto of rawItems) {
                 const pid = String(itemDto.productId || itemDto.id || itemDto.product || '').trim();
                 if (!pid) {
@@ -420,10 +443,11 @@ export class OrdersService {
                 const selectedSize = String((itemDto as any).size || (itemDto as any).selectedSize || (itemDto as any).sizeName || (itemDto as any).colorSize || '').trim();
 
                 if (!aggregatedMap.has(pid)) {
-                    aggregatedMap.set(pid, { totalQty: 0, sizeMap: new Map() });
+                    aggregatedMap.set(pid, { totalQty: 0, sizeMap: new Map(), lines: [] });
                 }
                 const entry = aggregatedMap.get(pid)!;
                 entry.totalQty += qty;
+                entry.lines.push({ size: selectedSize });
                 if (selectedSize) {
                     entry.sizeMap.set(selectedSize, (entry.sizeMap.get(selectedSize) || 0) + qty);
                 }
@@ -447,6 +471,13 @@ export class OrdersService {
                     isConnected = true;
                     await queryRunner.startTransaction();
 
+                    // Step 0: Refuse blacklisted customers (HARD_BLOCK on the phone, or on the IP for
+                    // storefront orders). Fails closed: a lookup error aborts the order.
+                    await this.assertNotHardBlocked(queryRunner, {
+                        phone: canonicalCustomerPhone || rawCustomerPhone,
+                        ip: options.placedByAdminId ? null : options.clientIp ?? null,
+                    });
+
                     // Step A: Sequential Clustered-PK Row Locks in Strict ASC Order
                     const lockedProductMap = new Map<string, Product>();
                     for (const pid of sortedProductIds) {
@@ -455,10 +486,9 @@ export class OrdersService {
                             lock: { mode: 'pessimistic_write' }
                         });
 
-                        if (!lockedProduct) {
-                            throw new HttpException(`Product with ID "${pid}" not found or inactive.`, HttpStatus.BAD_REQUEST);
-                        }
-                        lockedProductMap.set(pid, lockedProduct);
+                        // On sale (active + approved) and, for sized products, every line names a valid size.
+                        assertPurchasable(lockedProduct ?? { id: pid, isDeleted: true }, aggregatedMap.get(pid)!.lines);
+                        lockedProductMap.set(pid, lockedProduct!);
                     }
 
                     // Step B: Domain Consistency & Stock Sufficiency Validation
@@ -540,12 +570,21 @@ export class OrdersService {
                         });
                     }
 
-                    // Delivery Charge Rule
-                    let deliveryCharge = 120;
-                    const city = (dto.shippingAddress?.city || '').toLowerCase();
-                    if (city.includes('dhaka')) {
-                        deliveryCharge = 60;
+                    // Floor price: an order whose merchandise is free (100% product/mega discount, ৳0
+                    // price) is never accepted; a coupon is separately capped by capCouponDiscount.
+                    if (subtotal <= 0) {
+                        throw new HttpException(
+                            {
+                                statusCode: HttpStatus.BAD_REQUEST,
+                                code: 'ORDER_TOTAL_TOO_LOW',
+                                message: 'This order cannot be placed because its items have no payable price. Please contact support.',
+                            },
+                            HttpStatus.BAD_REQUEST
+                        );
                     }
+
+                    // Delivery charge from the exact shipping district (same rule as the preview).
+                    const deliveryCharge = quoteDelivery(dto.shippingAddress?.city).charge;
 
                     const uniqueOrderId = await this.uniqueCodeGeneratorService.getUniqueOrderId();
 
@@ -984,6 +1023,60 @@ export class OrdersService {
         }
     }
 
+    /** Refuses to ship a flagged/blacklisted customer's order. Fails closed when risk data cannot be read. */
+    private async assertNoRiskHold(order: Orders): Promise<void> {
+        if (!this.blacklistService) return;
+        let shipping: any = order.shippingAddress;
+        if (typeof shipping === 'string') {
+            try { shipping = JSON.parse(shipping); } catch { shipping = {}; }
+        }
+        let risk: Awaited<ReturnType<BlacklistService['evaluateRiskForCustomer']>>;
+        try {
+            risk = await this.blacklistService.evaluateRiskForCustomer(
+                { phone: shipping?.phone || '', email: shipping?.email || order.user?.email || '', ipAddress: '' },
+                { failClosed: true }
+            );
+        } catch {
+            throw new HttpException('Customer risk check is unavailable right now. Try again shortly.', HttpStatus.SERVICE_UNAVAILABLE);
+        }
+        if (risk.fulfillmentHold) {
+            throw new HttpException(
+                `Order ${order.orderId} is on risk hold (${risk.policyDecision}: ${risk.reason ?? 'flagged customer'}). Review the customer in the blacklist before shipping.`,
+                HttpStatus.CONFLICT
+            );
+        }
+    }
+
+    /**
+     * Rejects the order when the phone or IP has an active HARD_BLOCK blacklist entry.
+     *
+     * Runs inside the order transaction. A lookup failure propagates (fail closed), so a database
+     * hiccup can never let a blocked customer through. The response does not say the customer is
+     * blacklisted; the matched entry is logged for staff instead.
+     */
+    private async assertNotHardBlocked(
+        queryRunner: QueryRunner,
+        subject: { phone?: string | null; ip?: string | null }
+    ): Promise<void> {
+        if (!this.blacklistService) {
+            this.logger.warn('[Order Create] BlacklistService unavailable; blacklist check skipped.');
+            return;
+        }
+        const hit = await this.blacklistService.findActiveHardBlock(queryRunner.manager, subject);
+        if (!hit) return;
+        this.logger.warn(
+            `[Order Create] Refused: HARD_BLOCK blacklist entry ${hit.id} (${hit.subjectType}) matched this checkout.`
+        );
+        throw new HttpException(
+            {
+                statusCode: HttpStatus.FORBIDDEN,
+                code: 'ORDER_BLOCKED',
+                message: 'We could not place this order. Please contact customer support.',
+            },
+            HttpStatus.FORBIDDEN
+        );
+    }
+
     /**
      * Returns the order already created for this idempotency key, or null when there is none.
      *
@@ -1074,6 +1167,15 @@ export class OrdersService {
                     `Invalid status transition from "${currentStatus}" to "${targetStatus}".`,
                     HttpStatus.BAD_REQUEST
                 );
+            }
+
+            // 2b. Shipping guards for a manual move to SHIPPED: the same payment and risk checks as
+            // courier booking, so the status dropdown cannot ship an unpaid, under-review or
+            // blacklisted order. The courier sync (system actor) already checked before booking.
+            if (SHIP_TARGET_STATUSES.has(targetStatus) && isHumanActor(adminUser)) {
+                const paymentBlock = shipmentPaymentBlock(order);
+                if (paymentBlock) throw new HttpException(paymentBlock, HttpStatus.BAD_REQUEST);
+                await this.assertNoRiskHold(order);
             }
 
             // 3. Stock State Transition (Pessimistic Write Lock in ASC Clustered-PK Order)
@@ -1502,13 +1604,25 @@ export class OrdersService {
             const [orders, total] = await qb.getManyAndCount();
             const pageCount = Math.ceil(total / limit);
 
-            let activeBlacklists: BlacklistEntity[] = [];
-            if (this.blacklistService) {
+            // Risk flags from one indexed lookup on this page's own phones/emails, never the whole
+            // blacklist table. A lookup failure only hides the badges; it never fails the list.
+            const subjectOf = (order: Orders) => {
+                let parsedShipping: any = order.shippingAddress;
+                if (typeof parsedShipping === 'string') {
+                    try { parsedShipping = JSON.parse(parsedShipping); } catch { parsedShipping = null; }
+                }
+                return {
+                    key: order.id,
+                    phone: parsedShipping?.phone || order.user?.phone || null,
+                    email: (order.user?.email || parsedShipping?.email || '').trim().toLowerCase() || null,
+                };
+            };
+            let riskFlags = new Map<string, { isBlacklisted: boolean; isSuspicious: boolean }>();
+            if (this.blacklistService && orders?.length) {
                 try {
-                    activeBlacklists = await this.blacklistService.listBlacklists({ status: BlacklistStatusEnum.ACTIVE });
+                    riskFlags = await this.blacklistService.riskFlagsForSubjects(orders.map(subjectOf));
                 } catch (riskErr) {
-                    this.logger.warn(`Failed to retrieve active blacklists: ${riskErr instanceof Error ? riskErr.message : riskErr}`);
-                    activeBlacklists = [];
+                    this.logger.warn(`Failed to load order risk flags: ${riskErr instanceof Error ? riskErr.message : riskErr}`);
                 }
             }
 
@@ -1520,34 +1634,7 @@ export class OrdersService {
                     0
                 );
 
-                let parsedShipping = order.shippingAddress;
-                if (typeof parsedShipping === 'string') {
-                    try { parsedShipping = JSON.parse(parsedShipping); } catch {}
-                }
-                const phone = (parsedShipping?.phone || order.user?.phone || '').replace(/\D/g, '');
-                const email = (order.user?.email || parsedShipping?.email || '').trim().toLowerCase();
-                const ip = ((order as any).ipAddress || '').trim();
-
-                let isBlacklisted = false;
-                let isSuspicious = false;
-
-                for (const b of activeBlacklists) {
-                    if (b.subjectType === BlacklistSubjectTypeEnum.PHONE && phone && b.displayValue) {
-                        const bPhone = b.displayValue.replace(/\D/g, '');
-                        if (bPhone && (phone.endsWith(bPhone) || bPhone.endsWith(phone))) {
-                            if (b.severity === BlacklistSeverityEnum.HARD_BLOCK) isBlacklisted = true;
-                            else isSuspicious = true;
-                        }
-                    }
-                    if (b.customerEmail && email && b.customerEmail.toLowerCase() === email) {
-                        if (b.severity === BlacklistSeverityEnum.HARD_BLOCK) isBlacklisted = true;
-                        else isSuspicious = true;
-                    }
-                    if (b.subjectType === BlacklistSubjectTypeEnum.EXACT_IP && ip && b.ipAddress === ip) {
-                        if (b.severity === BlacklistSeverityEnum.HARD_BLOCK) isBlacklisted = true;
-                        else isSuspicious = true;
-                    }
-                }
+                const { isBlacklisted, isSuspicious } = riskFlags.get(order.id) ?? { isBlacklisted: false, isSuspicious: false };
 
                 return {
                     ...order,

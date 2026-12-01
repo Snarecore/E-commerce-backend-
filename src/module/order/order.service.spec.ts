@@ -120,6 +120,8 @@ describe('OrdersService', () => {
             id: 'product-1',
             name: 'Test T-Shirt',
             price: 500,
+            status: true,
+            isApprove: true,
             quantity: 10,
             discountType: 'NONE',
             discountAmount: 0,
@@ -164,7 +166,7 @@ describe('OrdersService', () => {
 
     it('TEST 3: Order currency always comes from the store config, never from the client', async () => {
         queryRunnerMock.manager.find.mockResolvedValue([
-            { id: 'product-1', name: 'Tee', price: 500, quantity: 10, discountType: 'NONE', discountAmount: 0, vendorId: 'vendor-1' }
+            { id: 'product-1', name: 'Tee', price: 500, status: true, isApprove: true, quantity: 10, discountType: 'NONE', discountAmount: 0, vendorId: 'vendor-1' }
         ]);
 
         const dto = {
@@ -365,6 +367,8 @@ describe('OrdersService', () => {
             id: 'product-1',
             name: 'Low Stock Item',
             price: 100,
+            status: true,
+            isApprove: true,
             quantity: 1
         };
 
@@ -449,6 +453,8 @@ describe('OrdersService', () => {
             id: 'product-order-first',
             name: 'Order-First Item',
             price: 1500,
+            status: true,
+            isApprove: true,
             quantity: 10,
             discountType: 'NONE',
             discountAmount: 0,
@@ -480,6 +486,8 @@ describe('OrdersService', () => {
             id: 'product-deadlock',
             name: 'Deadlock Test Item',
             price: 800,
+            status: true,
+            isApprove: true,
             quantity: 5,
             discountType: 'NONE',
             discountAmount: 0
@@ -592,6 +600,8 @@ describe('OrdersService', () => {
             id: 'prod-email',
             name: 'Email Test Product',
             price: 1500,
+            status: true,
+            isApprove: true,
             quantity: 10,
             featuredImage: 'https://example.com/item.jpg'
         };
@@ -677,6 +687,8 @@ describe('OrdersService', () => {
             id: 'prod-email-resilient',
             name: 'Resilience Test Product',
             price: 1200,
+            status: true,
+            isApprove: true,
             quantity: 5
         };
 
@@ -712,6 +724,8 @@ describe('OrdersService', () => {
             id: 'prod-notif-1',
             name: 'Notification Test T-Shirt',
             price: 1500,
+            status: true,
+            isApprove: true,
             quantity: 10
         };
 
@@ -830,6 +844,8 @@ describe('OrdersService', () => {
             id: 'prod-resolve-user',
             name: 'Resolvable T-Shirt',
             price: 990,
+            status: true,
+            isApprove: true,
             quantity: 5
         };
 
@@ -872,5 +888,184 @@ describe('OrdersService', () => {
             'Order Placed',
             expect.stringContaining('Your order #BB123456 has been placed successfully')
         );
+    });
+
+    describe('blacklist and purchasable checks on create', () => {
+        const onSale = {
+            id: 'p-on-sale',
+            name: 'Panjabi',
+            price: 1000,
+            quantity: 10,
+            status: true,
+            isApprove: true,
+            discountType: 'NONE',
+            discountAmount: 0,
+            vendorId: 'vendor-1'
+        };
+        const codDto = (items: any[]) => ({
+            paymentMethod: 'COD',
+            items,
+            shippingAddress: { city: 'Dhaka', name: 'Karim', phone: '01700000000', address: 'Banani' }
+        });
+        const errorOf = async (p: Promise<unknown>): Promise<HttpException> => {
+            try {
+                await p;
+            } catch (e) {
+                return e as HttpException;
+            }
+            throw new Error('expected the order to be refused');
+        };
+
+        it('refuses a HARD_BLOCK phone with 403 ORDER_BLOCKED and saves nothing', async () => {
+            queryRunnerMock.manager.find.mockResolvedValue([onSale]);
+            const findActiveHardBlock = jest.fn().mockResolvedValue({ id: 'bl-1', subjectType: 'PHONE' });
+            (service as any).blacklistService = { findActiveHardBlock };
+
+            const err = await errorOf(service.create(codDto([{ productId: 'p-on-sale', quantity: 1 }]) as any, null, { clientIp: '203.0.113.9' }));
+
+            expect(err.getStatus()).toBe(403);
+            expect((err.getResponse() as any).code).toBe('ORDER_BLOCKED');
+            expect(findActiveHardBlock).toHaveBeenCalledWith(queryRunnerMock.manager, {
+                phone: expect.stringContaining('1700000000'),
+                ip: '203.0.113.9'
+            });
+            expect(queryRunnerMock.rollbackTransaction).toHaveBeenCalled();
+            expect(queryRunnerMock.commitTransaction).not.toHaveBeenCalled();
+        });
+
+        it('fails closed: a blacklist lookup error aborts the order', async () => {
+            queryRunnerMock.manager.find.mockResolvedValue([onSale]);
+            (service as any).blacklistService = { findActiveHardBlock: jest.fn().mockRejectedValue(new Error('db down')) };
+
+            await expect(service.create(codDto([{ productId: 'p-on-sale', quantity: 1 }]) as any, null)).rejects.toBeDefined();
+            expect(queryRunnerMock.commitTransaction).not.toHaveBeenCalled();
+        });
+
+        it('checks only the phone, not the IP, for an order an admin places', async () => {
+            queryRunnerMock.manager.find.mockResolvedValue([onSale]);
+            const findActiveHardBlock = jest.fn().mockResolvedValue(null);
+            (service as any).blacklistService = { findActiveHardBlock };
+
+            const result = await service.create(codDto([{ productId: 'p-on-sale', quantity: 1 }]) as any, null, {
+                placedByAdminId: 'admin-1',
+                clientIp: '10.0.0.5'
+            });
+
+            expect(result.statusCode).toBe(201);
+            expect(findActiveHardBlock).toHaveBeenCalledWith(queryRunnerMock.manager, expect.objectContaining({ ip: null }));
+        });
+
+        it('refuses an inactive or unapproved product with 400 PRODUCT_UNAVAILABLE', async () => {
+            queryRunnerMock.manager.find.mockResolvedValue([{ ...onSale, isApprove: false }]);
+
+            const err = await errorOf(service.create(codDto([{ productId: 'p-on-sale', quantity: 1 }]) as any, null));
+
+            expect(err.getStatus()).toBe(400);
+            expect((err.getResponse() as any).code).toBe('PRODUCT_UNAVAILABLE');
+            expect(queryRunnerMock.commitTransaction).not.toHaveBeenCalled();
+        });
+
+        it('refuses an order whose items have no payable price (floor price)', async () => {
+            queryRunnerMock.manager.find.mockResolvedValue([{ ...onSale, price: 0 }]);
+
+            const err = await errorOf(service.create(codDto([{ productId: 'p-on-sale', quantity: 1 }]) as any, null));
+
+            expect(err.getStatus()).toBe(400);
+            expect((err.getResponse() as any).code).toBe('ORDER_TOTAL_TOO_LOW');
+            expect(queryRunnerMock.commitTransaction).not.toHaveBeenCalled();
+        });
+
+        it('charges the outside-Dhaka fee when "Dhaka" is only part of the address text', async () => {
+            queryRunnerMock.manager.find.mockResolvedValue([onSale]);
+            const dto = codDto([{ productId: 'p-on-sale', quantity: 1 }]);
+            dto.shippingAddress.city = 'Chattogram, near Dhaka Hotel';
+
+            const result = await service.create(dto as any, null);
+
+            expect((result.data as any).deliveryCharge).toBe(120);
+        });
+
+        it('refuses a sized product ordered without a size with 400 SIZE_REQUIRED', async () => {
+            queryRunnerMock.manager.find.mockResolvedValue([{ ...onSale, sizeStock: { M: 5, L: 5 } }]);
+
+            const err = await errorOf(service.create(codDto([{ productId: 'p-on-sale', quantity: 1 }]) as any, null));
+
+            expect(err.getStatus()).toBe(400);
+            expect((err.getResponse() as any).code).toBe('SIZE_REQUIRED');
+        });
+    });
+
+    describe('manual move to SHIPPED', () => {
+        const lockedOrder = (over: any) => ({
+            id: 'o1', orderId: 'BB1', status: 'Processing', paymentMethod: 'SSLCOMMERZ', paymentStatus: 'Unpaid',
+            orderSummaries: [], shippingAddress: { phone: '01700000000' }, statusHistory: [], ...over
+        });
+
+        it('refuses to ship an unpaid online order from the admin panel', async () => {
+            queryRunnerMock.manager.findOne = jest.fn().mockResolvedValue(lockedOrder({}));
+            await expect(
+                service.updateOrderStatus('o1', { newStatus: 'Shipped' } as any, { id: 'admin-1', role: 'admin' })
+            ).rejects.toThrow(/not paid/);
+            expect(queryRunnerMock.commitTransaction).not.toHaveBeenCalled();
+        });
+
+        it('refuses to ship a customer on risk hold, and fails closed when risk data is unavailable', async () => {
+            queryRunnerMock.manager.findOne = jest.fn().mockResolvedValue(lockedOrder({ paymentMethod: 'COD', paymentStatus: 'Pending' }));
+            (service as any).blacklistService = {
+                evaluateRiskForCustomer: jest.fn().mockResolvedValue({ fulfillmentHold: true, policyDecision: 'HOLD', reason: 'fraud' })
+            };
+            await expect(
+                service.updateOrderStatus('o1', { newStatus: 'Shipped' } as any, { id: 'admin-1', role: 'admin' })
+            ).rejects.toThrow(/risk hold/);
+
+            (service as any).blacklistService = { evaluateRiskForCustomer: jest.fn().mockRejectedValue(new Error('db')) };
+            await expect(
+                service.updateOrderStatus('o1', { newStatus: 'Shipped' } as any, { id: 'admin-1', role: 'admin' })
+            ).rejects.toThrow(/unavailable/);
+        });
+    });
+
+    describe('calculateOrderPreview purchasability', () => {
+        it('flags lines that cannot be bought, leaves them out of the total and blocks checkout', async () => {
+            (service as any).productRepository = {
+                findAll: jest.fn().mockResolvedValue([
+                    { id: 'live', name: 'Live', price: 500, status: true, isApprove: true, isDeleted: false, sizeStock: { M: 3 } },
+                    { id: 'draft', name: 'Draft', price: 900, status: false, isApprove: true, isDeleted: false }
+                ])
+            };
+            (service as any).dataSource.getRepository = jest.fn().mockReturnValue({ findOne: jest.fn().mockResolvedValue(null) });
+
+            const res = await service.calculateOrderPreview({
+                items: [
+                    { productId: 'live', quantity: 2, size: 'M' },
+                    { productId: 'draft', quantity: 1 }
+                ],
+                city: 'Dhaka'
+            });
+            const data = res.data as any;
+
+            expect(data.subtotal).toBe(1000);
+            expect(data.canCheckout).toBe(false);
+            expect(data.unavailableItems).toEqual([
+                expect.objectContaining({ productId: 'draft', code: 'PRODUCT_UNAVAILABLE' })
+            ]);
+            expect(data.items.find((i: any) => i.productId === 'draft')).toEqual(
+                expect.objectContaining({ purchasable: false, productName: 'Draft', itemSubtotal: 0 })
+            );
+        });
+
+        it('allows checkout when every line is on sale with a valid size', async () => {
+            (service as any).productRepository = {
+                findAll: jest.fn().mockResolvedValue([
+                    { id: 'live', name: 'Live', price: 500, status: true, isApprove: true, isDeleted: false, sizeStock: { M: 3 } }
+                ])
+            };
+            (service as any).dataSource.getRepository = jest.fn().mockReturnValue({ findOne: jest.fn().mockResolvedValue(null) });
+
+            const res = await service.calculateOrderPreview({ items: [{ productId: 'live', quantity: 1, size: 'M' }], city: 'Dhaka' });
+
+            expect((res.data as any).canCheckout).toBe(true);
+            expect((res.data as any).unavailableItems).toEqual([]);
+        });
     });
 });

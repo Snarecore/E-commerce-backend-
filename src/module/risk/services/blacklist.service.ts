@@ -4,7 +4,7 @@ import {
   NotFoundException,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import { DataSource, QueryRunner } from 'typeorm';
+import { DataSource, EntityManager, In, QueryRunner } from 'typeorm';
 import {
   BlacklistEntity,
   BlacklistSubjectTypeEnum,
@@ -15,13 +15,119 @@ import {
 import { AuditLogEntity } from '../entity/audit-log.entity';
 import { RiskSubjectLockEntity } from '../entity/risk-subject-lock.entity';
 import { IpSecurityService } from './ip-security.service';
+import { PhoneHashService } from './phone-hash.service';
+
+/** Risk flags for one order row in the admin list. */
+export interface OrderRiskFlags {
+  isBlacklisted: boolean;
+  isSuspicious: boolean;
+}
 
 @Injectable()
 export class BlacklistService {
   constructor(
     private readonly dataSource: DataSource,
     private readonly ipSecurity: IpSecurityService,
+    private readonly phoneHash: PhoneHashService,
   ) {}
+
+  /** Every hash a phone blacklist entry for this number could be stored under (one per key version). */
+  private phoneLookupHashes(rawPhone: string | null | undefined): string[] {
+    const digits = (rawPhone || '').replace(/\D/g, '');
+    if (digits.length < 10) return [];
+    const canonical = this.phoneHash.normalizeE164(digits);
+    return this.phoneHash.getAllLookupHashes(canonical).map((h) => h.hash);
+  }
+
+  private static isLive(entry: BlacklistEntity, now: Date): boolean {
+    return entry.status === BlacklistStatusEnum.ACTIVE && (!entry.expiresAt || entry.expiresAt > now);
+  }
+
+  /**
+   * The active HARD_BLOCK entry matching this phone or IP, or null. Used to refuse new orders.
+   *
+   * Fails closed: a lookup error is thrown, never read as "not blocked". Phone entries are matched
+   * by HMAC hash (indexed); IPs by exact match plus any CIDR range that contains them.
+   */
+  async findActiveHardBlock(
+    manager: EntityManager,
+    subject: { phone?: string | null; ip?: string | null },
+  ): Promise<BlacklistEntity | null> {
+    const now = new Date();
+    const hashes = this.phoneLookupHashes(subject.phone);
+    if (hashes.length > 0) {
+      const phoneEntries = await manager.find(BlacklistEntity, {
+        where: {
+          subjectType: BlacklistSubjectTypeEnum.PHONE,
+          valueHash: In(hashes),
+          severity: BlacklistSeverityEnum.HARD_BLOCK,
+          status: BlacklistStatusEnum.ACTIVE,
+        },
+      });
+      const hit = phoneEntries.find((e) => BlacklistService.isLive(e, now));
+      if (hit) return hit;
+    }
+
+    const ip = (subject.ip || '').trim();
+    if (ip && this.ipSecurity.isValidIp(ip)) {
+      const ipEntries = await manager.find(BlacklistEntity, {
+        where: [
+          { subjectType: BlacklistSubjectTypeEnum.EXACT_IP, ipAddress: ip, severity: BlacklistSeverityEnum.HARD_BLOCK, status: BlacklistStatusEnum.ACTIVE },
+          { subjectType: BlacklistSubjectTypeEnum.CIDR, severity: BlacklistSeverityEnum.HARD_BLOCK, status: BlacklistStatusEnum.ACTIVE },
+        ],
+      });
+      const hit = ipEntries.find((e) => {
+        if (!BlacklistService.isLive(e, now)) return false;
+        if (e.subjectType === BlacklistSubjectTypeEnum.EXACT_IP) return true;
+        return Boolean(e.networkAddress && e.prefixLength && this.ipSecurity.checkIpInCidr(ip, e.networkAddress, e.prefixLength));
+      });
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  /**
+   * Risk flags for a page of orders, keyed by the caller's row key, from one indexed query on the
+   * page's own phones/emails (never the whole blacklist table).
+   */
+  async riskFlagsForSubjects(
+    subjects: Array<{ key: string; phone?: string | null; email?: string | null }>,
+  ): Promise<Map<string, OrderRiskFlags>> {
+    const result = new Map<string, OrderRiskFlags>();
+    const hashToKeys = new Map<string, string[]>();
+    const emailToKeys = new Map<string, string[]>();
+    for (const s of subjects) {
+      result.set(s.key, { isBlacklisted: false, isSuspicious: false });
+      for (const h of this.phoneLookupHashes(s.phone)) hashToKeys.set(h, [...(hashToKeys.get(h) || []), s.key]);
+      const email = (s.email || '').trim().toLowerCase();
+      if (email) emailToKeys.set(email, [...(emailToKeys.get(email) || []), s.key]);
+    }
+    if (hashToKeys.size === 0 && emailToKeys.size === 0) return result;
+
+    const where: any[] = [];
+    if (hashToKeys.size > 0) {
+      where.push({ subjectType: BlacklistSubjectTypeEnum.PHONE, valueHash: In([...hashToKeys.keys()]), status: BlacklistStatusEnum.ACTIVE });
+    }
+    if (emailToKeys.size > 0) {
+      where.push({ customerEmail: In([...emailToKeys.keys()]), status: BlacklistStatusEnum.ACTIVE });
+    }
+    const entries = await this.dataSource.getRepository(BlacklistEntity).find({ where });
+
+    const now = new Date();
+    for (const e of entries) {
+      if (!BlacklistService.isLive(e, now)) continue;
+      const keys = [
+        ...(e.valueHash ? hashToKeys.get(e.valueHash) || [] : []),
+        ...(e.customerEmail ? emailToKeys.get(e.customerEmail.toLowerCase()) || [] : []),
+      ];
+      for (const key of keys) {
+        const flags = result.get(key)!;
+        if (e.severity === BlacklistSeverityEnum.HARD_BLOCK) flags.isBlacklisted = true;
+        else flags.isSuspicious = true;
+      }
+    }
+    return result;
+  }
 
   async checkIsHardBlockedInTx(
     queryRunner: QueryRunner,

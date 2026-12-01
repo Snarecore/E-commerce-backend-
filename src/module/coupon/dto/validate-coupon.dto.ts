@@ -26,4 +26,9 @@ export class ValidateCouponDto {
     @IsOptional()
     @IsString()
     deliveryZone?: string;
+
+    /** Customer phone; lets a guest's per-customer coupon limit be checked at preview time. */
+    @IsOptional()
+    @IsString()
+    phone?: string;
 }
