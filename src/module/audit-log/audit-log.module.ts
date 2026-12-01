@@ -3,6 +3,7 @@ import { APP_INTERCEPTOR } from '@nestjs/core';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuditLog } from './entities/audit-log.entity';
 import { AuditLogService } from './audit-log.service';
+import { AuditLogRetentionService } from './audit-log-retention.service';
 import { AuditLogController } from './audit-log.controller';
 import { AuditLogInterceptor } from './interceptors/audit-log.interceptor';
 
@@ -12,6 +13,7 @@ import { AuditLogInterceptor } from './interceptors/audit-log.interceptor';
     controllers: [AuditLogController],
     providers: [
         AuditLogService,
+        AuditLogRetentionService,
         {
             provide: APP_INTERCEPTOR,
             useClass: AuditLogInterceptor

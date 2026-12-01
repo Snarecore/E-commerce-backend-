@@ -16,8 +16,34 @@ describe('AuditSanitizer', () => {
     });
 
     it('keeps ordinary business fields', () => {
-        const input = { shippingAddress: 'Dhaka', searchKeyword: 'shirt', idempotencyKey: 'abc', status: 'Shipped' };
+        const input = { city: 'Dhaka', ipAddress: '203.0.113.9', emailAddress: 'a@b.com', searchKeyword: 'shirt', idempotencyKey: 'abc', status: 'Shipped' };
         expect(AuditSanitizer.sanitize(input)).toEqual(input);
+    });
+
+    it('masks phone numbers under phone keys and inside free text', () => {
+        const out = AuditSanitizer.sanitize({
+            phone: '01712345678',
+            customerPhone: '+8801812345678',
+            note: 'Called 01912-345678 twice',
+            displayValue: '8801612345678',
+        });
+        expect(out).toEqual({
+            phone: '017*****678',
+            customerPhone: '018*****678',
+            note: 'Called 019*****678 twice',
+            displayValue: '016*****678',
+        });
+    });
+
+    it('replaces street-level address fields but keeps city and structure', () => {
+        const out = AuditSanitizer.sanitize({
+            before: { shippingAddress: { name: 'Karim', phone: '01712345678', address: 'House 5, Road 2, Banani', city: 'Dhaka' } },
+            after: { shippingAddress: 'House 9, Gulshan', deliveryNote: 'Ring the bell' },
+        });
+        expect(out).toEqual({
+            before: { shippingAddress: { name: 'Karim', phone: '017*****678', address: '[ADDRESS_UPDATED]', city: 'Dhaka' } },
+            after: { shippingAddress: '[ADDRESS_UPDATED]', deliveryNote: '[ADDRESS_UPDATED]' },
+        });
     });
 
     it('truncates oversized payloads', () => {
