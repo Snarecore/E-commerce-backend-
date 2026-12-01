@@ -23,6 +23,7 @@ import { MainCategory } from '../main-category/entities/main-category.entity';
 import { FirstCategory } from '../first-category/entities/first-category.entity';
 import { SecondCategory } from '../second-category/entities/second-category.entity';
 import { resolvePagination } from '../../../utils/pagination.util';
+import { planCatalogSizeEdit } from './stock/catalog-size-edit';
 
 @Injectable()
 export class ProductService {
@@ -507,13 +508,14 @@ export class ProductService {
                 dto.slug = slug;
             }
 
-            if (dto.sizeStock && typeof dto.sizeStock === 'object') {
-                const totalQty = Object.values(dto.sizeStock).reduce((sum, q) => sum + (Number(q) || 0), 0);
-                dto.quantity = totalQty;
-                if (!dto.sizesString) {
-                    dto.sizesString = Object.keys(dto.sizeStock).join(',');
-                }
-            }
+            // Stock is never set by a catalogue edit (the form's numbers are stale); only the set of
+            // offered sizes may change, applied to the row-locked current stock.
+            const requestedStock = { quantity: dto.quantity, sizeStock: dto.sizeStock };
+            const productIsSized = Boolean(output.sizeStock && typeof output.sizeStock === 'object') || dto.sizeStock !== undefined;
+            delete dto.quantity;
+            delete dto.sizeStock;
+            if (productIsSized) delete dto.sizesString;
+            const { staleStockIgnored } = await this.applyCatalogSizeEdit(id, requestedStock);
 
             let featuredImagePromise: Promise<string | undefined> = Promise.resolve(output.featuredImage);
             if (files?.featuredImage?.[0]) {
@@ -595,11 +597,33 @@ export class ProductService {
                 });
             }
 
-            return ResponseUtils.successResponseHandler(200, 'Data updated successfully.', 'data', response);
+            const message = staleStockIgnored
+                ? 'Product updated. Stock quantities were not changed: use Stock Adjustment to change stock.'
+                : 'Data updated successfully.';
+            return ResponseUtils.successResponseHandler(200, message, 'data', response);
         } catch (error: unknown) {
             // HttpExceptions keep their status; anything else is logged and masked by the global filter
             throw error;
         }
+    }
+
+    /**
+     * Applies a change to the offered sizes under a row lock, from the stock as it is now (never
+     * from the edit form's copy). See planCatalogSizeEdit for the rules.
+     */
+    private async applyCatalogSizeEdit(
+        id: string,
+        requested: { quantity?: unknown; sizeStock?: unknown }
+    ): Promise<{ staleStockIgnored: boolean }> {
+        return this.dataSource.transaction(async (manager) => {
+            const locked = await manager.findOne(Product, { where: { id }, lock: { mode: 'pessimistic_write' } });
+            if (!locked) throw new HttpException('Data does not exist!', HttpStatus.BAD_REQUEST);
+            const plan = planCatalogSizeEdit({ quantity: locked.quantity, sizeStock: locked.sizeStock }, requested);
+            if (plan.sizeStock !== undefined) {
+                await manager.update(Product, id, { sizeStock: plan.sizeStock, sizesString: plan.sizesString as any });
+            }
+            return { staleStockIgnored: plan.staleStockIgnored };
+        });
     }
 
     async updateProductStaus(id: string, dto: UpdateProductStatusDto): Promise<ApiResponse<Product>> {

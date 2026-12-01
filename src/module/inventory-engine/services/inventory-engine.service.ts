@@ -20,7 +20,11 @@ import { AdjustmentStatus, AdjustmentReason, AdjustmentMode } from '../../../enu
 import { OrderStatus } from '../../../enums/order-status.enum';
 import { resolvePagination } from '../../../utils/pagination.util';
 
-/** Statuses from which a parcel can come back: delivered, or returned by the courier undelivered. */
+/**
+ * Statuses from which a parcel can come back: dispatched, delivered, or already marked Returned by
+ * the courier (refused/undeliverable, waiting for inspection). Whether anything is left to return
+ * is decided per line by `returnedQuantity`, not by the status.
+ */
 const RETURNABLE_ORDER_STATUSES = new Set<string>([
     OrderStatus.SHIPPED,
     OrderStatus.LOADED_FOR_DELIVERY,
@@ -28,6 +32,7 @@ const RETURNABLE_ORDER_STATUSES = new Set<string>([
     OrderStatus.OUT_FOR_DELIVERY,
     OrderStatus.DELIVERED,
     OrderStatus.COMPLETED,
+    OrderStatus.RETURNED,
 ]);
 
 const returnLineKey = (productId: string, size?: string | null): string => `${productId}${size ? ` / ${size.trim()}` : ''}`;
@@ -580,38 +585,59 @@ export class InventoryEngineService {
                 throw new HttpException(`Order "${dto.orderId}" not found.`, HttpStatus.NOT_FOUND);
             }
 
-            // A return can only be processed once, for a parcel that actually left the warehouse.
-            // Cancelled/rejected orders were already restocked automatically.
+            // Only a parcel that actually left the warehouse can come back. Cancelled/rejected
+            // orders were already restocked automatically.
             if (!RETURNABLE_ORDER_STATUSES.has(order.status)) {
                 throw new HttpException(
-                    order.status === OrderStatus.RETURNED
-                        ? `Order ${order.orderId} has already been processed as returned.`
-                        : `Order ${order.orderId} cannot be returned from status "${order.status}".`,
+                    `Order ${order.orderId} cannot be returned from status "${order.status}".`,
                     HttpStatus.CONFLICT
                 );
             }
 
-            // Every returned line must exist on the order, and never exceed what was ordered
+            // Each line can be returned only up to what is still outstanding on it. The order row
+            // lock above serialises concurrent returns of the same order.
             const lines = await findOrderLines(queryRunner.manager, order);
-            const ordered = new Map<string, number>();
+            const outstanding = new Map<string, number>();
             for (const line of lines) {
                 const key = returnLineKey(line.productId, line.size || line.selectedSize);
-                ordered.set(key, (ordered.get(key) ?? 0) + (Number(line.quantity) || 0));
+                const left = Math.max(0, (Number(line.quantity) || 0) - (Number(line.returnedQuantity) || 0));
+                outstanding.set(key, (outstanding.get(key) ?? 0) + left);
             }
+            const totalOutstanding = [...outstanding.values()].reduce((a, b) => a + b, 0);
+            if (totalOutstanding === 0) {
+                throw new HttpException(`Order ${order.orderId} has already been fully processed as returned.`, HttpStatus.CONFLICT);
+            }
+
             const requested = new Map<string, number>();
             for (const item of dto.items) {
                 const key = returnLineKey(item.productId, item.size);
                 requested.set(key, (requested.get(key) ?? 0) + Math.max(1, Number(item.returnedQuantity) || 1));
             }
             for (const [key, qty] of requested) {
-                const orderedQty = ordered.get(key) ?? 0;
-                if (qty > orderedQty) {
+                const left = outstanding.get(key) ?? 0;
+                if (qty > left) {
                     throw new HttpException(
-                        `Cannot return ${qty} of "${key}": order ${order.orderId} contains ${orderedQty}.`,
+                        `Cannot return ${qty} of "${key}": order ${order.orderId} contains ${left} not yet returned.`,
                         HttpStatus.BAD_REQUEST
                     );
                 }
             }
+
+            // Record the returned units on the order lines (oldest line first for duplicates).
+            for (const [key, qty] of requested) {
+                let toAssign = qty;
+                for (const line of lines) {
+                    if (toAssign === 0) break;
+                    if (returnLineKey(line.productId, line.size || line.selectedSize) !== key) continue;
+                    const already = Number(line.returnedQuantity) || 0;
+                    const take = Math.min(toAssign, Math.max(0, (Number(line.quantity) || 0) - already));
+                    if (take === 0) continue;
+                    await queryRunner.manager.update(OrderSummary, { id: line.id }, { returnedQuantity: already + take });
+                    line.returnedQuantity = already + take;
+                    toAssign -= take;
+                }
+            }
+            const fullyReturned = lines.every((l) => (Number(l.returnedQuantity) || 0) >= (Number(l.quantity) || 0));
 
             const restoredItems: any[] = [];
             const damagedItems: any[] = [];
@@ -620,12 +646,15 @@ export class InventoryEngineService {
             const sortedItems = [...dto.items].sort((a, b) => a.productId.localeCompare(b.productId));
 
             for (const item of sortedItems) {
+                // A product unpublished or deleted since the sale still gets its units back.
                 const product = await queryRunner.manager.findOne(Product, {
-                    where: { id: item.productId, isDeleted: false },
+                    where: { id: item.productId },
                     lock: { mode: 'pessimistic_write' }
                 });
 
-                if (!product) continue;
+                if (!product) {
+                    throw new HttpException(`Product ${item.productId} on order ${order.orderId} no longer exists.`, HttpStatus.CONFLICT);
+                }
 
                 const qty = Math.max(1, Number(item.returnedQuantity) || 1);
                 const currentOnHand = Number(product.quantity) || 0;
@@ -729,7 +758,7 @@ export class InventoryEngineService {
                 timestamp: nowIso,
                 updatedBy: user?.name || user?.email || 'Admin',
                 updatedByUserId: user?.id || user?.userId,
-                note: `Return processed (Restored: ${restoredItems.length} items, Damaged: ${damagedItems.length} items). Reason: ${dto.reason}`
+                note: `Return processed${fullyReturned ? '' : ' (partial)'} (Restored: ${restoredItems.length} items, Damaged: ${damagedItems.length} items). Reason: ${dto.reason}`
             });
             order.statusHistory = history;
 
