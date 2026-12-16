@@ -241,7 +241,7 @@ describe('InventoryEngineService', () => {
                 mode: AdjustmentMode.SUBTRACTION,
                 notes: 'Damaged item batch',
                 items: [
-                    { productId: 'prod-uuid-1', size: 'M', quantity: 2, unitCost: 100 }
+                    { productId: 'prod-uuid-1', size: 'M', quantity: 2 }
                 ]
             }, { id: 'admin-1', name: 'Admin' });
 
@@ -250,6 +250,84 @@ describe('InventoryEngineService', () => {
             expect(queryRunner.commitTransaction).toHaveBeenCalled();
             expect(adj.status).toBe(AdjustmentStatus.PENDING_APPROVAL);
             expect(adj.totalItemsAdjusted).toBe(2);
+        });
+    });
+
+    describe('adjustStock idempotency', () => {
+        it('returns the earlier movement without touching stock when the key was already used', async () => {
+            const queryRunner = dataSource.createQueryRunner();
+            const earlier = { id: 'mv-earlier', idempotencyKey: 'key-1' };
+            (queryRunner.manager.findOne as jest.Mock)
+                .mockResolvedValueOnce({ ...mockProduct })
+                .mockResolvedValueOnce(earlier);
+
+            const result = await service.adjustStock({
+                productId: 'prod-uuid-1',
+                quantityChange: -2,
+                movementType: StockMovementType.MANUAL_CORRECTION,
+                referenceType: StockReferenceType.MANUAL,
+                idempotencyKey: 'key-1',
+            });
+
+            expect(result.movement).toBe(earlier);
+            expect(queryRunner.manager.update).not.toHaveBeenCalled();
+        });
+    });
+
+    describe('processOrderReturn guards', () => {
+        const returnDto = (qty = 1) => ({
+            orderId: 'ORD-1001',
+            reason: 'Customer return',
+            items: [{ productId: 'prod-uuid-1', size: 'M', returnedQuantity: qty, condition: 'GOOD' as const }],
+        });
+
+        const withOrder = (status: string, orderedQty = 1, returnedQty = 0) => {
+            const queryRunner = dataSource.createQueryRunner();
+            (queryRunner.manager.findOne as jest.Mock).mockReset();
+            (queryRunner.manager.update as jest.Mock).mockClear();
+            (queryRunner.manager.findOne as jest.Mock)
+                .mockResolvedValueOnce({ id: 'o1', orderId: 'ORD-1001', status, statusHistory: [] })
+                .mockResolvedValueOnce({ ...mockProduct });
+            (queryRunner.manager as any).find = jest.fn().mockResolvedValue([
+                { id: 'line-1', productId: 'prod-uuid-1', size: 'M', quantity: orderedQty, returnedQuantity: returnedQty },
+            ]);
+            return queryRunner;
+        };
+
+        it('refuses an order that was cancelled or never dispatched', async () => {
+            for (const status of ['Cancelled', 'Pending', 'Rejected']) {
+                withOrder(status);
+                await expect(service.processOrderReturn(returnDto(), { id: 'admin' })).rejects.toThrow(HttpException);
+            }
+        });
+
+        it('processes a parcel the courier already marked Returned, and records the returned units', async () => {
+            const queryRunner = withOrder('Returned', 1, 0);
+            const result = await service.processOrderReturn(returnDto(), { id: 'admin' });
+
+            expect(result.restoredItems).toEqual([expect.objectContaining({ productId: 'prod-uuid-1', size: 'M', qty: 1 })]);
+            expect(queryRunner.manager.update).toHaveBeenCalledWith(OrderSummary, { id: 'line-1' }, { returnedQuantity: 1 });
+            expect(queryRunner.manager.update).toHaveBeenCalledWith(Product, 'prod-uuid-1', expect.objectContaining({ quantity: 21 }));
+            expect(queryRunner.commitTransaction).toHaveBeenCalled();
+        });
+
+        it('never restocks the same units twice', async () => {
+            withOrder('Returned', 1, 1);
+            await expect(service.processOrderReturn(returnDto(), { id: 'admin' })).rejects.toThrow(/already been fully processed/);
+        });
+
+        it('allows the rest of a partially returned line, but no more', async () => {
+            withOrder('Returned', 3, 2);
+            await expect(service.processOrderReturn(returnDto(2), { id: 'admin' })).rejects.toThrow(/contains 1 not yet returned/);
+
+            const queryRunner = withOrder('Returned', 3, 2);
+            await service.processOrderReturn(returnDto(1), { id: 'admin' });
+            expect(queryRunner.manager.update).toHaveBeenCalledWith(OrderSummary, { id: 'line-1' }, { returnedQuantity: 3 });
+        });
+
+        it('refuses to return more than was ordered', async () => {
+            withOrder('Delivered', 1);
+            await expect(service.processOrderReturn(returnDto(2), { id: 'admin' })).rejects.toThrow(/contains 1/);
         });
     });
 

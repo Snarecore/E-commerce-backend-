@@ -1,8 +1,11 @@
+import { PaidOrderApplier } from './services/paid-order-applier.service';
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
-import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import * as orderStock from '../order/stock/order-stock';
+import * as couponLedger from '../coupon/coupon-usage.ledger';
 import { PaymentsService } from './payments.service';
 import { SslcommerzService } from './services/sslcommerz.service';
 import { PaymentConfirmationService } from './services/payment-confirmation.service';
@@ -122,6 +125,12 @@ describe('PaymentsService - Payment Retry & Expiry', () => {
                 save: jest.fn().mockImplementation((e) => Promise.resolve(e)),
                 update: jest.fn().mockResolvedValue({ affected: 1 }),
                 create: jest.fn().mockImplementation((cls: any, data: any) => ({ ...data, id: 'created-id-1' })),
+                createQueryBuilder: jest.fn().mockReturnValue({
+                    update: jest.fn().mockReturnThis(),
+                    set: jest.fn().mockReturnThis(),
+                    where: jest.fn().mockReturnThis(),
+                    execute: jest.fn().mockResolvedValue({ affected: 0 }),
+                }),
             },
         };
 
@@ -164,6 +173,7 @@ describe('PaymentsService - Payment Retry & Expiry', () => {
 
         const module: TestingModule = await Test.createTestingModule({
             providers: [
+                PaidOrderApplier,
                 PaymentsService,
                 { provide: ConfigService, useValue: mockConfigService },
                 { provide: getRepositoryToken(Orders), useValue: mockOrderRepo },
@@ -268,6 +278,7 @@ describe('PaymentsService - Payment Retry & Expiry', () => {
                 userId: 'user-1',
                 paymentStatus: PaymentStatus.UNPAID,
                 status: OrderStatus.CANCELLED,
+                statusHistory: [{ status: OrderStatus.CANCELLED, timestamp: '2026-01-01T00:00:00.000Z', updatedBy: 'system', note: 'Payment window expired' }],
                 totalAmount: '1200.00',
                 payments: [
                     {
@@ -322,6 +333,7 @@ describe('PaymentsService - Payment Retry & Expiry', () => {
                 userId: 'user-1',
                 paymentStatus: PaymentStatus.UNPAID,
                 status: OrderStatus.CANCELLED,
+                statusHistory: [{ status: OrderStatus.CANCELLED, timestamp: '2026-01-01T00:00:00.000Z', updatedBy: 'system', note: 'Payment window expired' }],
                 totalAmount: '1200.00',
                 payments: [],
                 orderSummaries: [
@@ -592,6 +604,23 @@ describe('PaymentsService - Payment Retry & Expiry', () => {
             expect(mockQueryRunner.commitTransaction).toHaveBeenCalled();
         });
 
+        it('refuses to mark a refund succeeded when the total would exceed the captured amount', async () => {
+            const mockPayment = { id: 'pay-1', amount: '500.00', order: { id: 'ord-1', paymentStatus: PaymentStatus.PAID } };
+            const failedThenRetried = { id: 'ref-a', refundId: 'REF-A', paymentId: 'pay-1', status: RefundStatus.FAILED, amount: '500.00' };
+            const alreadySucceeded = { id: 'ref-b', refundId: 'REF-B', paymentId: 'pay-1', status: RefundStatus.SUCCEEDED, amount: '500.00' };
+
+            mockQueryRunner.manager.findOne.mockImplementation((entityClass: any) => {
+                if (entityClass === PaymentRefunds) return Promise.resolve(failedThenRetried);
+                if (entityClass === Payments) return Promise.resolve(mockPayment);
+                return Promise.resolve(null);
+            });
+            mockQueryRunner.manager.find.mockResolvedValue([failedThenRetried, alreadySucceeded]);
+
+            await expect(service.adminRefundAction('ref-a', 'MARK_SUCCEEDED', 'oops', 'admin-1')).rejects.toThrow(BadRequestException);
+            expect(failedThenRetried.status).toBe(RefundStatus.FAILED);
+            expect(mockQueryRunner.commitTransaction).not.toHaveBeenCalled();
+        });
+
         it('should mark order as PARTIALLY_REFUNDED if total succeeded refunds are less than paid amount', async () => {
             const mockOrder = {
                 id: 'ord-1',
@@ -752,6 +781,7 @@ describe('PaymentsService - Payment Retry & Expiry', () => {
                     orderId: 'ORD-1',
                     paymentStatus: PaymentStatus.UNPAID,
                     status: OrderStatus.PENDING,
+                    totalAmount: '1000.00',
                     payments: [
                         {
                             gateway: PaymentGateway.STRIPE,
@@ -1164,6 +1194,138 @@ describe('PaymentsService - Payment Retry & Expiry', () => {
                     })
                 );
             });
+        });
+    });
+
+    describe('adminReviewAction REJECT (money safety)', () => {
+        const reviewPayment = (overrides: Partial<Payments> = {}) =>
+            ({
+                id: 'pay-1',
+                orderId: 'order-1',
+                tranId: 'TRX-1',
+                gateway: PaymentGateway.SSLCOMMERZ,
+                status: PaymentAttemptStatus.PROCESSING,
+                needsAdminReview: true,
+                amount: '1060.00',
+                currency: 'BDT',
+                ...overrides,
+            }) as Payments;
+        const pendingOrder = () => ({
+            id: 'order-1',
+            orderId: 'BB100001',
+            status: OrderStatus.PENDING,
+            paymentStatus: PaymentStatus.REVIEW_REQUIRED,
+            orderSummaries: [{ productId: 'p1', quantity: 1 }],
+            statusHistory: [],
+        });
+
+        let releaseStock: jest.SpyInstance;
+        let releaseCoupon: jest.SpyInstance;
+
+        beforeEach(() => {
+            releaseStock = jest.spyOn(orderStock, 'releaseOrderStock').mockResolvedValue(undefined as any);
+            releaseCoupon = jest.spyOn(couponLedger, 'releaseCouponUsage').mockResolvedValue(undefined as any);
+        });
+        afterEach(() => jest.restoreAllMocks());
+
+        /** Loads the payment for adminReviewAction and serves locked rows by entity. */
+        const arrange = (payment: Payments, lockedPayment: Payments = { ...payment } as Payments) => {
+            mockPaymentRepo.findOne.mockResolvedValue(payment);
+            const lockOrder: string[] = [];
+            mockQueryRunner.manager.findOne.mockImplementation(async (entity: unknown) => {
+                if (entity === Orders) return lockOrder.push('order'), pendingOrder();
+                if (entity === Payments) return lockOrder.push('payment'), lockedPayment;
+                return null;
+            });
+            return { lockOrder };
+        };
+
+        it('refuses to reject a PAID payment and points to a refund', async () => {
+            arrange(reviewPayment({ status: PaymentAttemptStatus.PAID }));
+
+            await expect(service.adminReviewAction('pay-1', 'REJECT', 'wrong amount', 'admin-1')).rejects.toThrow(
+                BadRequestException
+            );
+            expect(mockSslcommerzService.queryTransaction).not.toHaveBeenCalled();
+            expect(mockQueryRunner.startTransaction).not.toHaveBeenCalled();
+        });
+
+        it('refuses to reject a charged attempt without an external refund reference', async () => {
+            arrange(reviewPayment());
+            mockSslcommerzService.queryTransaction.mockResolvedValue({
+                APIConnect: 'DONE',
+                element: [{ status: 'VALID', amount: '1000.00', currency: 'BDT' }],
+            });
+
+            const error = await service.adminReviewAction('pay-1', 'REJECT', 'amount mismatch', 'admin-1').catch((e) => e);
+            expect(error).toBeInstanceOf(ConflictException);
+            expect(error.getResponse()).toMatchObject({
+                code: 'GATEWAY_CHARGED_REFUND_REFERENCE_REQUIRED',
+                charged: { amount: '1000.00', currency: 'BDT' },
+            });
+            expect(mockQueryRunner.startTransaction).not.toHaveBeenCalled();
+            expect(releaseStock).not.toHaveBeenCalled();
+        });
+
+        it('rejects a charged attempt once the external refund reference is given, and records it', async () => {
+            arrange(reviewPayment());
+            mockSslcommerzService.queryTransaction.mockResolvedValue({
+                APIConnect: 'DONE',
+                element: [{ status: 'VALIDATED', amount: '1000.00', currency: 'BDT' }],
+            });
+
+            const result = await service.adminReviewAction('pay-1', 'REJECT', 'amount mismatch', 'admin-1', {
+                externalRefundReference: 'SSL-RF-778',
+            });
+
+            expect(result.success).toBe(true);
+            const saved = mockQueryRunner.manager.save.mock.calls.map((c: any[]) => c[0]);
+            const payment = saved.find((e: any) => e.id === 'pay-1');
+            expect(payment.status).toBe(PaymentAttemptStatus.FAILED);
+            expect(payment.failureCode).toBe('ADMIN_REJECTED_REFUNDED_EXTERNALLY');
+            expect(payment.failureReason).toContain('SSL-RF-778');
+            const audit = saved.find((e: any) => e.action === 'ADMIN_PAYMENT_REJECT');
+            expect(audit.metadata).toMatchObject({
+                externalRefundReference: 'SSL-RF-778',
+                gatewayCharged: { amount: '1000.00', currency: 'BDT' },
+            });
+            expect(releaseStock).toHaveBeenCalled();
+            expect(mockQueryRunner.commitTransaction).toHaveBeenCalled();
+        });
+
+        it('changes nothing when the gateway cannot say whether the customer was charged', async () => {
+            arrange(reviewPayment());
+            mockSslcommerzService.queryTransaction.mockRejectedValue(new Error('ETIMEDOUT'));
+
+            await expect(service.adminReviewAction('pay-1', 'REJECT', 'no response', 'admin-1')).rejects.toThrow(
+                ServiceUnavailableException
+            );
+            expect(mockQueryRunner.startTransaction).not.toHaveBeenCalled();
+        });
+
+        it('rejects an uncharged attempt, cancels the waiting order and releases stock, locking the order first', async () => {
+            const { lockOrder } = arrange(reviewPayment({ status: PaymentAttemptStatus.PENDING, needsAdminReview: false }));
+            mockSslcommerzService.queryTransaction.mockResolvedValue({ APIConnect: 'DONE', element: [] });
+
+            await service.adminReviewAction('pay-1', 'REJECT', 'customer abandoned', 'admin-1');
+
+            expect(lockOrder).toEqual(['order', 'payment']);
+            const order = mockQueryRunner.manager.save.mock.calls.map((c: any[]) => c[0]).find((e: any) => e.id === 'order-1');
+            expect(order.status).toBe(OrderStatus.CANCELLED);
+            expect(releaseStock).toHaveBeenCalled();
+            expect(releaseCoupon).toHaveBeenCalledWith(expect.anything(), 'BB100001');
+        });
+
+        it('aborts when a webhook confirmed the payment while the gateway was being queried', async () => {
+            arrange(reviewPayment(), reviewPayment({ status: PaymentAttemptStatus.PAID }));
+            mockSslcommerzService.queryTransaction.mockResolvedValue({ APIConnect: 'DONE', element: [] });
+
+            await expect(service.adminReviewAction('pay-1', 'REJECT', 'late', 'admin-1')).rejects.toThrow(
+                BadRequestException
+            );
+            expect(mockQueryRunner.rollbackTransaction).toHaveBeenCalled();
+            expect(mockQueryRunner.commitTransaction).not.toHaveBeenCalled();
+            expect(releaseStock).not.toHaveBeenCalled();
         });
     });
 });

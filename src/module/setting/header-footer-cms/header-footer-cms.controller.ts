@@ -1,3 +1,4 @@
+import { UploadPolicy, uploadOptions } from '../../../common/upload/upload.policy';
 import { Controller, Get, Post, Body, UseInterceptors, UploadedFiles, UseGuards } from '@nestjs/common';
 import { CONFIG } from '../../../utils/config';
 import { ApiResponse, ResponseUtils } from '../../../utils/response.utils';
@@ -12,7 +13,9 @@ import { Roles } from '../../../decorators/role.decorator';
 import { Role } from '../../../enums/role.enum';
 import { HeaderFooterCms } from './entities/header-footer-cms.entity';
 import { Public } from '../../../decorators/public.decorator';
+import { PermissionModule, RequirePermission, SkipPermission } from '../../../decorators/permission.decorator';
 
+@PermissionModule('header_footer_cms', { POST: 'update' })
 @Controller({ path: "header-footer-cms", version: CONFIG.API_VERSION })
 export class HeaderFooterCmsController {
 	constructor(private readonly service: HeaderFooterCmsService) { }
@@ -20,12 +23,10 @@ export class HeaderFooterCmsController {
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
 	@Post()
-	@UseInterceptors(FileFieldsInterceptor(
-        [
+	@UseInterceptors(FileFieldsInterceptor([
             { name: "headerLogo", maxCount: 1 },
 			{ name: "footerLogo", maxCount: 1 }
-        ]
-    ))
+        ], uploadOptions(UploadPolicy.ADMIN_MEDIA)))
 	async updateOrCreateData(
 		@Body() dto: UpdateHeaderFooterCmsDto,
 		@UploadedFiles() files: {
@@ -38,6 +39,7 @@ export class HeaderFooterCmsController {
 
 	@UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
+	@SkipPermission()
 	@Get()
 	async findAll(): Promise<ApiResponse<HeaderFooterCms[]>> {
 		return await this.service.findAll();
@@ -45,6 +47,7 @@ export class HeaderFooterCmsController {
 
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
+	@RequirePermission('appearance:update')
 	@Post('theme')
 	async updateTheme(
 		@Body() body: { primaryColor?: string; secondaryColor?: string; themeConfig?: any }

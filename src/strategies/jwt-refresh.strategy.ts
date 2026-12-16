@@ -7,8 +7,9 @@ import { readRefreshCookie } from '../utils/cookie-config';
 import { AuthTokenType, getRefreshTokenSecret } from '../module/auth/session/auth-token.types';
 
 /**
- * Guards POST /auth/refresh-token. The refresh token is read only from its httpOnly
- * cookie and must be signed with the refresh secret and carry type=refresh.
+ * Guards POST /auth/refresh-token. The token comes from the httpOnly cookie, or for customers
+ * on cookie-blocking browsers from the body / x-refresh-token header; AuthService refuses an
+ * admin token from anywhere but the cookie. It must be signed with the refresh secret and carry type=refresh.
  * Session-level checks (rotation, revocation, reuse) happen in AuthSessionService.
  */
 @Injectable()

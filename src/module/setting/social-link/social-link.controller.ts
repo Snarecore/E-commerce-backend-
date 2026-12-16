@@ -1,3 +1,4 @@
+import { UploadPolicy, uploadOptions } from '../../../common/upload/upload.policy';
 import {
     Controller,
     Get,
@@ -10,6 +11,7 @@ import {
     UploadedFiles,
     Query,
     UseGuards,
+    ParseUUIDPipe,
 } from '@nestjs/common';
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import { CONFIG } from '../../../utils/config';
@@ -25,7 +27,9 @@ import { SocialLinkInterface } from './type/social-link.type';
 import { SocialLinkFilterDto } from './dto/social-link-filter.dto';
 import { SocialLink } from './entities/social-link.entity';
 import { UpdateSocialLinkDto } from './dto/update-social-link.dto';
+import { PermissionModule } from '../../../decorators/permission.decorator';
 
+@PermissionModule('social_links')
 @Controller({ path: 'social-link', version: CONFIG.API_VERSION })
 export class SocialLinkController {
     constructor(private readonly service: SocialLinkService) {}
@@ -33,7 +37,7 @@ export class SocialLinkController {
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     @Post()
-    @UseInterceptors(FileFieldsInterceptor([{ name: 'icon', maxCount: 1 }]))
+    @UseInterceptors(FileFieldsInterceptor([{ name: 'icon', maxCount: 1 }], uploadOptions(UploadPolicy.ADMIN_MEDIA)))
     async create(
         @Body() dto: CreateSocialLinkDto,
         @UploadedFiles()
@@ -64,16 +68,16 @@ export class SocialLinkController {
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     @Get(':id')
-    async findOne(@Param('id') id: string): Promise<ApiResponse<SocialLink>> {
+    async findOne(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<SocialLink>> {
         return await this.service.findOne(id);
     }
 
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     @Patch(':id')
-    @UseInterceptors(FileFieldsInterceptor([{ name: 'icon', maxCount: 1 }]))
+    @UseInterceptors(FileFieldsInterceptor([{ name: 'icon', maxCount: 1 }], uploadOptions(UploadPolicy.ADMIN_MEDIA)))
     async update(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Body() dto: UpdateSocialLinkDto,
         @UploadedFiles()
         files: {
@@ -86,7 +90,7 @@ export class SocialLinkController {
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     @Delete(':id')
-    async remove(@Param('id') id: string): Promise<ApiResponse<boolean>> {
+    async remove(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<boolean>> {
         return await this.service.remove(id);
     }
 }

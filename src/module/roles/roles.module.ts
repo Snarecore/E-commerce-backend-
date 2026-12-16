@@ -2,16 +2,13 @@ import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { Roles } from './entities/role.entity';
 import { RolesController } from './roles.controller';
-import { RolesRepository } from './roles.repository';
 import { RolesService } from './roles.service';
 
+// AdminPermissionService comes from the global AdminPermissionModule.
 @Module({
-	imports: [
-		TypeOrmModule.forFeature([Roles])
-	],
+	imports: [TypeOrmModule.forFeature([Roles])],
 	controllers: [RolesController],
-	providers: [RolesService, RolesRepository],
-	exports: [RolesService, RolesRepository]
+	providers: [RolesService],
+	exports: [RolesService]
 })
-
 export class RolesModule {}

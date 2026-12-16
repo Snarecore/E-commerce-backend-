@@ -14,6 +14,8 @@ import { MegaDiscountModule } from '../setting/mega-discount/mega-discount.modul
 import { SocketModule } from '../socket/socket.module';
 import { RiskModule } from '../risk/risk.module';
 import { OrderExpiryWorker } from './order-expiry.worker';
+import { UnpaidOrderCancellationService } from './cancellation/unpaid-order-cancellation.service';
+import { OrderConfirmationNotifier } from './cancellation/order-confirmation-notifier.service';
 import { PaymentsModule } from '../payments/payments.module';
 import { EmailServiceModule } from '../email-service/email-sender.module';
 import { InventoryEngineModule } from '../inventory-engine/inventory-engine.module';
@@ -40,7 +42,9 @@ import { CheckoutVerificationModule } from '../checkout-verification/checkout-ve
 		UniqueCodeGeneratorRepository, 
 		OrderSummaryRepository,
 		ProductRepository,
-		OrderExpiryWorker
+		OrderExpiryWorker,
+		UnpaidOrderCancellationService,
+		OrderConfirmationNotifier
 	],
 	exports: [OrdersService, OrdersRepository]
 })

@@ -1,50 +1,31 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import { DataSource, In, LessThanOrEqual } from 'typeorm';
-import Stripe from 'stripe';
+import { DataSource, IsNull, LessThanOrEqual } from 'typeorm';
 import { Orders } from './entity/order.entity';
 import { OrderStatus, PaymentStatus } from '../../enums/order-status.enum';
-import { Payments } from '../payments/entities/payment.entity';
-import { PaymentAttemptStatus, PaymentGateway } from '../payments/enums/payment.enum';
-import { SslcommerzService } from '../payments/services/sslcommerz.service';
-import { Product } from '../inventory/product/entities/product.entity';
-import { OrderSummary } from '../order-summary/entity/order-summary.entity';
-import { InventoryEngineService } from '../inventory-engine/services/inventory-engine.service';
-import { StockMovementType, StockReferenceType } from '../../enums/stock-movement.enum';
+import { PaymentAttemptStatus } from '../payments/enums/payment.enum';
+import { UnpaidOrderCancellationService } from './cancellation/unpaid-order-cancellation.service';
+import { OrderConfirmationNotifier } from './cancellation/order-confirmation-notifier.service';
+import { OrderConfirmationStatus } from './enums/order-confirmation.enum';
+
+/** How long a postponed expiry waits before it is checked again. */
+const ORDER_EXPIRY_RECHECK_MS = 15 * 60 * 1000;
 
 @Injectable()
 export class OrderExpiryWorker {
     private readonly logger = new Logger(OrderExpiryWorker.name);
-    private stripeClient: Stripe | null = null;
-
     constructor(
         private readonly dataSource: DataSource,
-        private readonly sslcommerzService: SslcommerzService,
-        @Optional() private readonly configService?: ConfigService,
-        @Optional() private readonly inventoryEngineService?: InventoryEngineService
+        private readonly cancellation: UnpaidOrderCancellationService,
+        @Optional() private readonly notifier?: OrderConfirmationNotifier
     ) {}
-
-    private getStripeClient(): Stripe | null {
-        if (!this.stripeClient) {
-            const secretKey =
-                (this.configService && this.configService.get<string>('STRIPE_SECRET_KEY')) ||
-                (this.configService && this.configService.get<string>('API_SECRET_KEY')) ||
-                process.env.STRIPE_SECRET_KEY ||
-                process.env.API_SECRET_KEY;
-            if (secretKey) {
-                this.stripeClient = new Stripe(secretKey);
-            }
-        }
-        return this.stripeClient;
-    }
 
     /**
      * Singleton cron execution guarded by MySQL Advisory Lock.
      * Enforces strict single-connection lifecycle for GET_LOCK and RELEASE_LOCK in nested try/finally.
-     * Runs every 10 minutes.
      */
-    @Cron(CronExpression.EVERY_10_MINUTES)
+    // Every 5 minutes, so an order is cancelled within minutes of its 48h window (ORDER_CONFIRMATION_WINDOW_MINUTES)
+    @Cron(CronExpression.EVERY_5_MINUTES)
     async handleExpiredOrders(): Promise<void> {
         let queryRunner: any = null;
         let lockAcquired = false;
@@ -77,16 +58,37 @@ export class OrderExpiryWorker {
                     isDeleted: false
                 },
                 relations: ['payments', 'orderSummaries'],
+                // Oldest first; postponed orders move their next check forward (see postpone), so a
+                // handful of stuck orders can never occupy every slot of every run
+                order: { orderPaymentExpiresAt: 'ASC' },
                 take: 20
             });
 
-            if (expiredCandidates.length === 0) return;
-
-            this.logger.log(`[Order Expiry Worker] Found ${expiredCandidates.length} candidate expired order(s).`);
-
-            for (const order of expiredCandidates) {
-                await this.processExpiredOrder(order);
+            if (expiredCandidates?.length) {
+                this.logger.log(`[Order Expiry Worker] Found ${expiredCandidates.length} candidate expired order(s).`);
+                for (const order of expiredCandidates) {
+                    await this.processExpiredOrder(order);
+                }
             }
+
+            // COD orders have no payment window: they expire when not confirmed within 48h
+            const unconfirmedCod = await orderRepo.find({
+                where: {
+                    status: OrderStatus.PENDING,
+                    confirmationStatus: OrderConfirmationStatus.PENDING,
+                    confirmationDeadline: LessThanOrEqual(now),
+                    orderPaymentExpiresAt: IsNull(),
+                    isDeleted: false
+                },
+                relations: ['payments'],
+                order: { confirmationDeadline: 'ASC' },
+                take: 20
+            });
+            for (const order of unconfirmedCod || []) {
+                await this.processUnconfirmedOrder(order);
+            }
+
+            await this.notifier?.sendDueReminders(now);
         } catch (err: any) {
             this.logger.error(`[Order Expiry Worker Error] ${err?.message}`);
         } finally {
@@ -104,213 +106,68 @@ export class OrderExpiryWorker {
     }
 
     /**
-     * Processes a single expired candidate order.
-     * External Gateway checks are performed with ZERO DB locks.
+     * Leaves the order pending and moves its next expiry check forward, so it drops to the back of
+     * the queue instead of blocking every run until someone resolves it.
+     */
+    private async postpone(order: Orders, reason: string): Promise<void> {
+        this.logger.warn(`[Order Expiry] Postponing cancellation of ${order.orderId}: ${reason}`);
+        await this.dataSource
+            .getRepository(Orders)
+            .update(order.id, { orderPaymentExpiresAt: new Date(Date.now() + ORDER_EXPIRY_RECHECK_MS) });
+    }
+
+    /**
+     * Cancels one expired order through the shared unpaid-order cancellation, which checks the
+     * gateways before touching stock. COD orders have no payment window and are never touched.
      */
     async processExpiredOrder(order: Orders): Promise<void> {
-        // 0. If order is COD or has no payment expiry, NEVER auto-cancel!
-        const isCod = !order.paymentMethod || 
-                      order.paymentMethod.toUpperCase() === 'COD' || 
-                      order.paymentMethod.toUpperCase() === 'CASH_ON_DELIVERY' ||
-                      order.paymentMethod.toLowerCase().includes('cash');
-        if (isCod || !order.orderPaymentExpiresAt) {
-            return;
-        }
-
-        const payments = order.payments || [];
-
-        // 1. If any payment attempt is PAID, do NOT cancel
-        if (payments.some((p) => p.status === PaymentAttemptStatus.PAID)) {
-            return;
-        }
-
-        // 2. If any payment is under review or currently processing, do NOT auto-cancel
-        if (payments.some((p) => p.needsAdminReview || p.status === PaymentAttemptStatus.PROCESSING)) {
-            this.logger.log(`[Order Expiry] Order ${order.orderId} has payments under review or processing. Skipping auto-cancel.`);
-            return;
-        }
-
-        // 3. Gateway-Specific Verification (Zero DB locks)
-        // Check SSLCommerz attempts
-        for (const payment of payments) {
-            const isSslcz =
-                payment.gateway === PaymentGateway.SSLCOMMERZ ||
-                !payment.gateway ||
-                payment.tranId?.startsWith('SSLCZ-');
-
-            if (isSslcz && (payment.status === PaymentAttemptStatus.PENDING || payment.status === PaymentAttemptStatus.UNKNOWN)) {
-                try {
-                    const queryRes = await this.sslcommerzService.queryTransaction(payment.tranId);
-                    const element = queryRes?.element?.[0];
-                    if (element && (element.status === 'VALID' || element.status === 'VALIDATED')) {
-                        this.logger.warn(`[Order Expiry] Order ${order.orderId} payment is VALID on SSLCommerz! Postponing cancellation.`);
-                        return; // Postpone cancellation for reconciliation
-                    }
-                } catch {
-                    // Gateway query failed/timed out: Keep order pending for safety
-                    this.logger.warn(`[Order Expiry] SSLCommerz query failed/timed out for order ${order.orderId}. Postponing cancellation.`);
-                    return;
-                }
-            }
-        }
-
-        // Check Stripe attempts and cancel cancellable intent
-        const stripe = this.getStripeClient();
-        for (const payment of payments) {
-            const isStripe = payment.gateway === PaymentGateway.STRIPE || payment.tranId?.startsWith('pi_');
-            const intentId = payment.tranId?.startsWith('pi_') ? payment.tranId : order.paymentIntentId;
-
-            if (isStripe && intentId && intentId.startsWith('pi_') && stripe) {
-                try {
-                    const intent = await stripe.paymentIntents.retrieve(intentId);
-                    if (intent.status === 'succeeded' || intent.status === 'processing') {
-                        this.logger.warn(`[Order Expiry] Order ${order.orderId} Stripe intent is ${intent.status}! Postponing cancellation.`);
-                        return;
-                    }
-
-                    const cancellableStatuses = [
-                        'requires_payment_method',
-                        'requires_confirmation',
-                        'requires_action',
-                        'requires_capture'
-                    ];
-
-                    if (cancellableStatuses.includes(intent.status)) {
-                        const canceledIntent = await stripe.paymentIntents.cancel(intentId);
-                        if (canceledIntent.status !== 'canceled') {
-                            this.logger.warn(
-                                `[Order Expiry] Stripe cancel returned status "${canceledIntent.status}". Expected "canceled". Postponing cancellation.`
-                            );
-                            return;
-                        }
-                        this.logger.log(`[Order Expiry] Successfully cancelled Stripe PaymentIntent ${intentId} on gateway.`);
-                    }
-                } catch (stripeErr: any) {
-                    this.logger.warn(
-                        `[Order Expiry] Stripe query/cancel error for order ${order.orderId}: ${stripeErr?.message}. Postponing cancellation.`
-                    );
-                    return;
-                }
-            }
-        }
-
-        // 4. Safe to Cancel & Restock inside DB Transaction with Order Row Lock
-        const queryRunner = this.dataSource.createQueryRunner();
-        await queryRunner.connect();
-        await queryRunner.startTransaction();
+        const isCod =
+            !order.paymentMethod ||
+            order.paymentMethod.toUpperCase() === 'COD' ||
+            order.paymentMethod.toUpperCase() === 'CASH_ON_DELIVERY' ||
+            order.paymentMethod.toLowerCase().includes('cash');
+        if (isCod || !order.orderPaymentExpiresAt) return;
 
         try {
-            const lockedOrder = await queryRunner.manager.findOne(Orders, {
-                where: { id: order.id },
-                lock: { mode: 'pessimistic_write' }
+            const result = await this.cancellation.cancel(order, {
+                actor: 'system',
+                allowedStatuses: [OrderStatus.PENDING],
+                paymentAttemptStatus: PaymentAttemptStatus.EXPIRED,
+                ledgerReason: 'EXPIRED_PAYMENT_TIMEOUT',
+                note: 'Order payment window expired without successful payment. Stock restored.',
+                confirmationExpiry: true,
             });
-
-            if (!lockedOrder || lockedOrder.status !== OrderStatus.PENDING || lockedOrder.paymentStatus === PaymentStatus.PAID) {
-                await queryRunner.rollbackTransaction();
-                return;
+            if (result.outcome === 'postponed') {
+                await this.postpone(order, result.reason);
+            } else if (result.outcome === 'skipped') {
+                this.logger.log(`[Order Expiry] Order ${order.orderId} not cancelled: ${result.reason}`);
+            } else if (result.outcome === 'cancelled') {
+                await this.notifier?.notifyExpired(result.order);
             }
-
-            // Atomic Stock Restock in Strict ASC Primary Key Order
-            const summaries = await queryRunner.manager.find(OrderSummary, {
-                where: { orderId: lockedOrder.orderId }
-            });
-
-            // Aggregate restock requirements by Product ID and Size
-            const aggregatedRestock = new Map<string, { totalQty: number; sizeMap: Map<string, number> }>();
-            for (const item of summaries) {
-                if (!item.productId) continue;
-                if (!aggregatedRestock.has(item.productId)) {
-                    aggregatedRestock.set(item.productId, { totalQty: 0, sizeMap: new Map() });
-                }
-                const entry = aggregatedRestock.get(item.productId)!;
-                const qty = Number(item.quantity) || 1;
-                entry.totalQty += qty;
-                const selectedSize = (item as any).size || (item as any).selectedSize || '';
-                if (selectedSize) {
-                    entry.sizeMap.set(selectedSize, (entry.sizeMap.get(selectedSize) || 0) + qty);
-                }
-            }
-
-            const sortedProductIds = Array.from(aggregatedRestock.keys()).sort(); // 🔒 Deterministic ASC Clustered-PK Order
-
-            // Sequential Clustered-PK Row Locks in ASC Order and atomic restock
-            for (const productId of sortedProductIds) {
-                const req = aggregatedRestock.get(productId)!;
-                const product = await queryRunner.manager.findOne(Product, {
-                    where: { id: productId },
-                    lock: { mode: 'pessimistic_write' }
-                });
-
-                if (product) {
-                    const currentQty = Number(product.quantity) || 0;
-                    let updatedSizeStock = product.sizeStock;
-
-                    if (updatedSizeStock && typeof updatedSizeStock === 'object') {
-                        updatedSizeStock = { ...updatedSizeStock };
-                        for (const [sizeName, restockQty] of req.sizeMap.entries()) {
-                            const currentSizeQty = Number(updatedSizeStock[sizeName]) || 0;
-                            updatedSizeStock[sizeName] = currentSizeQty + restockQty;
-                        }
-                    }
-
-                    await queryRunner.manager.update(Product, product.id, {
-                        quantity: currentQty + req.totalQty,
-                        sizeStock: updatedSizeStock
-                    });
-
-                    if (this.inventoryEngineService) {
-                        for (const [sizeName, restockQty] of req.sizeMap.entries()) {
-                            await this.inventoryEngineService.recordMovement({
-                                productId: product.id,
-                                sku: product.sku || null,
-                                size: sizeName || null,
-                                movementType: StockMovementType.SALE_CANCEL_RELEASE,
-                                quantityChange: restockQty,
-                                onHandBefore: currentQty,
-                                onHandAfter: currentQty + req.totalQty,
-                                referenceType: StockReferenceType.ORDER,
-                                referenceId: lockedOrder.orderId,
-                                reason: 'EXPIRED_PAYMENT_TIMEOUT',
-                                note: `Order ${lockedOrder.orderId} expired payment timeout restock`
-                            }, queryRunner.manager);
-                        }
-                    }
-                }
-            }
-
-            // Atomically mark pending/unknown payments as EXPIRED
-            await queryRunner.manager.update(
-                Payments,
-                { orderId: lockedOrder.id, status: In([PaymentAttemptStatus.PENDING, PaymentAttemptStatus.UNKNOWN]) },
-                {
-                    status: PaymentAttemptStatus.EXPIRED,
-                    failureReason: 'Order payment window expired without completion'
-                }
-            );
-
-            // Update order status to CANCELLED
-            lockedOrder.status = OrderStatus.CANCELLED;
-            lockedOrder.paymentStatus = PaymentStatus.UNPAID;
-
-            const nowIso = new Date().toISOString();
-            lockedOrder.statusHistory = [
-                ...(lockedOrder.statusHistory || []),
-                {
-                    status: OrderStatus.CANCELLED,
-                    timestamp: nowIso,
-                    updatedBy: 'system',
-                    note: 'Order payment window expired without successful payment. Stock restored.'
-                }
-            ];
-
-            await queryRunner.manager.save(lockedOrder);
-            await queryRunner.commitTransaction();
-            this.logger.log(`[Order Expiry] Successfully cancelled expired order ${lockedOrder.orderId} and restocked inventory.`);
         } catch (err: any) {
-            await queryRunner.rollbackTransaction();
             this.logger.error(`[Order Expiry Transaction Error] Failed to cancel order ${order.orderId}: ${err?.message}`);
-        } finally {
-            await queryRunner.release();
+        }
+    }
+
+    /** Expires a COD order nobody confirmed within its 48-hour window and releases its stock. */
+    async processUnconfirmedOrder(order: Orders): Promise<void> {
+        try {
+            const result = await this.cancellation.cancel(order, {
+                actor: 'system',
+                allowedStatuses: [OrderStatus.PENDING],
+                paymentAttemptStatus: PaymentAttemptStatus.EXPIRED,
+                ledgerReason: 'CONFIRMATION_EXPIRED',
+                note: 'Order was not confirmed within 48 hours. Stock released.',
+                confirmationExpiry: true,
+            });
+            if (result.outcome === 'cancelled') {
+                this.logger.log(`[Order Expiry] Order ${order.orderId} expired unconfirmed; stock released.`);
+                await this.notifier?.notifyExpired(result.order);
+            } else if (result.outcome !== 'recovered_payment') {
+                this.logger.log(`[Order Expiry] Order ${order.orderId} not expired: ${result.reason}`);
+            }
+        } catch (err: any) {
+            this.logger.error(`[Order Expiry Transaction Error] Failed to expire order ${order.orderId}: ${err?.message}`);
         }
     }
 }

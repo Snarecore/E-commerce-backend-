@@ -7,6 +7,7 @@ import { FirebasePhoneProvider } from '../providers/firebase-phone.provider';
 import { MockPhoneProvider } from '../providers/mock-phone.provider';
 import { normalizeBDPhone } from '../../../utils/phone-normalizer.util';
 import { createProofFingerprint, verifyPepperedOtpHash } from '../../../utils/crypto-hasher.util';
+import { getOtpPepper } from '../../../configs/secrets';
 import { ConfigService } from '@nestjs/config';
 
 @Injectable()
@@ -97,7 +98,7 @@ export class VerificationOrchestratorService {
             // Scenario 1: OTP Code verification (Direct OTP or Mock OTP)
             if (dto.otpCode) {
                 const code = dto.otpCode.trim();
-                const pepper = this.configService?.get<string>('JWT_SECRET') || process.env.JWT_SECRET || 'bazaarbound_otp_pepper_2026';
+                const pepper = getOtpPepper((key) => this.configService?.get<string>(key));
                 let isValid = false;
 
                 if (challenge.otpCodeHash && verifyPepperedOtpHash(code, pepper, challenge.otpCodeHash)) {

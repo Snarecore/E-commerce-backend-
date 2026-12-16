@@ -75,7 +75,7 @@ export class SteadfastWebhookController {
             String(req?.headers?.['x-webhook-token'] || '').trim() ||
             String(req?.headers?.['webhook-token'] || '').trim() ||
             String(req?.headers?.['secret-key'] || '').trim() ||
-            String((req?.query as any)?.token || '').trim() ||
+            // Never from the query string: URLs end up in proxy and access logs
             String((req?.body as any)?.token || (req?.body as any)?.secret_token || body?.token || body?.secret_token || '').trim();
 
         const a = createHash('sha256').update(candidate).digest();

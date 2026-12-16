@@ -39,7 +39,7 @@ export const clearAuthCookie = (res: Response, name: string): void => {
 const LEGACY_COOKIE_NAMES = ['accessToken', 'refreshToken'];
 
 export const setSessionCookies = (res: Response, role: string | undefined, tokens: { accessToken: string; refreshToken?: string }): void => {
-	const isAdmin = String(role || '').toLowerCase() === 'admin';
+	const isAdmin = isAdminRole(role);
 	setAuthCookie(res, isAdmin ? COOKIE_NAMES.ADMIN_ACCESS : COOKIE_NAMES.CUSTOMER_ACCESS, tokens.accessToken, ACCESS_TOKEN_MAX_AGE);
 	if (tokens.refreshToken) {
 		setAuthCookie(res, isAdmin ? COOKIE_NAMES.ADMIN_REFRESH : COOKIE_NAMES.CUSTOMER_REFRESH, tokens.refreshToken, REFRESH_TOKEN_MAX_AGE);
@@ -48,6 +48,37 @@ export const setSessionCookies = (res: Response, role: string | undefined, token
 
 export const clearSessionCookies = (res: Response): void => {
 	[...Object.values(COOKIE_NAMES), ...LEGACY_COOKIE_NAMES].forEach((name) => clearAuthCookie(res, name));
+};
+
+/** True for the admin role. Admin sessions live only in httpOnly cookies (never in a response body). */
+export const isAdminRole = (role: string | undefined | null): boolean => String(role || '').toLowerCase() === 'admin';
+
+/**
+ * Tokens to put in a login/refresh response body. Customers get them (some storefront browsers block
+ * third-party cookies, e.g. incognito Safari). Admins get none: the admin panel uses only the httpOnly
+ * cookies, so a token in the body would only be something an XSS payload could read.
+ */
+export const tokensForResponseBody = (
+	role: string | undefined | null,
+	tokens: { accessToken?: string; refreshToken?: string | null }
+): { accessToken?: string; refreshToken?: string } => {
+	if (isAdminRole(role)) return {};
+	return { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken ?? undefined };
+};
+
+export type RefreshTokenSource = 'cookie' | 'body' | 'header';
+
+/** The refresh token on a request and where it came from (cookie first), or null. */
+export const readRefreshTokenWithSource = (req: any): { token: string; source: RefreshTokenSource } | null => {
+	if (!req) return null;
+	const cookies = req.cookies;
+	const cookieToken = cookies?.[COOKIE_NAMES.ADMIN_REFRESH] || cookies?.[COOKIE_NAMES.CUSTOMER_REFRESH];
+	if (typeof cookieToken === 'string' && cookieToken) return { token: cookieToken, source: 'cookie' };
+	const bodyToken = req.body?.refreshToken;
+	if (typeof bodyToken === 'string' && bodyToken) return { token: bodyToken, source: 'body' };
+	const headerToken = req.headers?.['x-refresh-token'];
+	if (typeof headerToken === 'string' && headerToken) return { token: headerToken, source: 'header' };
+	return null;
 };
 
 export const readRefreshCookie = (reqOrCookies: any): string | null => {

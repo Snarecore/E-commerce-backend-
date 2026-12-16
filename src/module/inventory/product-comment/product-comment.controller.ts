@@ -15,7 +15,9 @@ import { Request } from 'express';
 import { ProductCommentService } from './product-comment.service';
 import { CommentNode } from './types/comment-node.type';
 import { ApiResponse } from '../../../utils/response.utils';
+import { PermissionModule } from '../../../decorators/permission.decorator';
 
+@PermissionModule('product_review')
 @Controller({ path: 'product-comment', version: CONFIG.API_VERSION })
 export class ProductCommentController {
     constructor(private readonly service: ProductCommentService) { }

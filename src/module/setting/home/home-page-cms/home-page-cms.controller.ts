@@ -1,3 +1,4 @@
+import { UploadPolicy, uploadOptions } from '../../../../common/upload/upload.policy';
 import { Controller, Get, Post, Body, UseInterceptors, UploadedFiles, UseGuards } from '@nestjs/common';
 import { CONFIG } from '../../../../utils/config';
 import { ApiResponse } from '../../../../utils/response.utils';
@@ -12,7 +13,9 @@ import { RolesGuard } from '../../../../guards/role.guard';
 import { Roles } from '../../../../decorators/role.decorator';
 import { Role } from '../../../../enums/role.enum';
 import { Public } from '../../../../decorators/public.decorator';
+import { PermissionModule } from '../../../../decorators/permission.decorator';
 
+@PermissionModule('home_cms', { POST: 'update' })
 @Controller({ path: "home-page-cms", version: CONFIG.API_VERSION })
 export class HomePageCmsController {
 	constructor(private readonly service: HomePageCmsService) { }
@@ -20,11 +23,9 @@ export class HomePageCmsController {
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
 	@Post()
-	@UseInterceptors(FileFieldsInterceptor(
-        [
+	@UseInterceptors(FileFieldsInterceptor([
             { name: "bannerImage", maxCount: 1 }
-        ]
-    ))
+        ], uploadOptions(UploadPolicy.ADMIN_MEDIA)))
 	async updateOrCreateData(
 		@Body() dto: UpdateHomePageCmsDto,
 		@UploadedFiles() files: {

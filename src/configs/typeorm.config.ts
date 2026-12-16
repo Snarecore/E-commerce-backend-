@@ -4,9 +4,21 @@ import { TypeOrmModuleOptions } from '@nestjs/typeorm';
 import { DataSource, DataSourceOptions } from 'typeorm';
 import { join } from 'path';
 
+/**
+ * ConfigService returns the *validated* (typed) value when ConfigModule ran validateEnv,
+ * and the raw string when this file is loaded by the TypeORM CLI. Normalise both to string.
+ */
+function readString(configService: ConfigService, ...keys: string[]): string | undefined {
+	for (const key of keys) {
+		const value = configService.get<unknown>(key);
+		if (value !== undefined && value !== null && String(value).trim() !== '') return String(value);
+	}
+	return undefined;
+}
+
 function getValidatedInt(configService: ConfigService, key: string, defaultValue: number, min: number = 1): number {
-	const rawVal = configService.get<string>(key);
-	if (rawVal === undefined || rawVal === null || rawVal.trim() === '') return defaultValue;
+	const rawVal = readString(configService, key);
+	if (rawVal === undefined) return defaultValue;
 	const parsed = Number(rawVal);
 	if (isNaN(parsed) || !Number.isInteger(parsed) || parsed < min) {
 		throw new Error(`[Config Error] Environment variable ${key} must be a valid integer >= ${min}. Received: "${rawVal}"`);
@@ -14,15 +26,17 @@ function getValidatedInt(configService: ConfigService, key: string, defaultValue
 	return parsed;
 }
 
-export const getTypeOrmConfig = (): TypeOrmModuleOptions => {
-	const configService = new ConfigService();
-
-	const host = configService.get<string>('DATABASE_HOST') || configService.get<string>('DB_HOST');
-	const port = Number(configService.get('DATABASE_PORT') || configService.get('DB_PORT')) || 4000;
-	const username = configService.get<string>('DATABASE_USERNAME') || configService.get<string>('DB_USER');
-	const password = configService.get<string>('DATABASE_PASSWORD') || configService.get<string>('DB_PASSWORD');
-	const database = configService.get<string>('DATABASE_NAME') || configService.get<string>('DB_NAME');
-	const sslConfig = configService.get<string>('DATABASE_SSL') || configService.get<string>('DB_SSL');
+/**
+ * @param configService the app's validated ConfigService (TypeOrmModule.forRootAsync). The TypeORM
+ *        CLI calls this without one, so it falls back to a plain ConfigService over process.env.
+ */
+export const getTypeOrmConfig = (configService: ConfigService = new ConfigService()): TypeOrmModuleOptions => {
+	const host = readString(configService, 'DATABASE_HOST', 'DB_HOST');
+	const port = Number(readString(configService, 'DATABASE_PORT', 'DB_PORT')) || 4000;
+	const username = readString(configService, 'DATABASE_USERNAME', 'DB_USER');
+	const password = readString(configService, 'DATABASE_PASSWORD', 'DB_PASSWORD');
+	const database = readString(configService, 'DATABASE_NAME', 'DB_NAME');
+	const sslConfig = readString(configService, 'DATABASE_SSL', 'DB_SSL');
 
 	const isSslRequired = sslConfig === 'true' || host?.includes('tidbcloud.com');
 
@@ -37,7 +51,7 @@ export const getTypeOrmConfig = (): TypeOrmModuleOptions => {
 
 	const mysqlMaxConnections = getValidatedInt(configService, 'MYSQL_MAX_CONNECTIONS', 150, 1);
 	const budgetPercent = getValidatedInt(configService, 'DB_CONNECTION_BUDGET_PERCENT', 70, 1);
-	const pm2Instances = getValidatedInt(configService, 'PM2_INSTANCES', isVercel ? 1 : 2, 1);
+	const pm2Instances = getValidatedInt(configService, 'PM2_INSTANCES', 1, 1);
 
 	const effectiveBudget = pm2Instances * connectionLimit;
 	const maxAllowedBudget = Math.floor(mysqlMaxConnections * (budgetPercent / 100));
@@ -68,7 +82,7 @@ export const getTypeOrmConfig = (): TypeOrmModuleOptions => {
 		entities: [join(__dirname, '../**/*.entity{.ts,.js}')],
 		synchronize: false,
 		dropSchema: false,
-		logging: configService.get<string>('DATABASE_LOGGING') === 'true' || configService.get<string>('DB_LOGGING') === 'true',
+		logging: readString(configService, 'DATABASE_LOGGING', 'DB_LOGGING') === 'true',
 		migrations: [join(__dirname, '../database/migrations/*{.ts,.js}')],
 		migrationsTableName: 'migrations'
 	};
@@ -85,7 +99,7 @@ export async function validateServerMaxConnections(ds: DataSource): Promise<void
 				const configService = new ConfigService();
 				const connectionLimit = getValidatedInt(configService, 'DB_CONNECTION_LIMIT', 20, 1);
 				const budgetPercent = getValidatedInt(configService, 'DB_CONNECTION_BUDGET_PERCENT', 70, 1);
-				const pm2Instances = getValidatedInt(configService, 'PM2_INSTANCES', 2, 1);
+				const pm2Instances = getValidatedInt(configService, 'PM2_INSTANCES', 1, 1);
 
 				const effectiveBudget = pm2Instances * connectionLimit;
 				const maxAllowedBudget = Math.floor(serverMaxConn * (budgetPercent / 100));

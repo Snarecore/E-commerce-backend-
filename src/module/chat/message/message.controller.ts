@@ -1,3 +1,4 @@
+import { UploadPolicy, uploadOptions } from '../../../common/upload/upload.policy';
 import {
     Controller,
     Get,
@@ -30,6 +31,7 @@ import { Message } from './entities/message.entity';
 import { Conversation } from '../conversation/entities/conversation.entity';
 import { EnrichedConversation } from '../conversation/type/conversation.type';
 import { SpaceService } from '../../space-module/space-service/space.service';
+import { PermissionModule } from '../../../decorators/permission.decorator';
 
 interface AuthenticatedUser {
     id: string;
@@ -42,6 +44,7 @@ interface AuthenticatedRequest extends Request {
     user: AuthenticatedUser;
 }
 
+@PermissionModule('chat')
 @Controller({ path: 'message', version: CONFIG.API_VERSION })
 export class MessageController {
     constructor(
@@ -135,7 +138,7 @@ export class MessageController {
     @UseGuards(JwtAuthGuard)
     @Roles(Role.CUSTOMER)
     @Post('upload')
-    @UseInterceptors(FileInterceptor('file'))
+    @UseInterceptors(FileInterceptor('file', uploadOptions(UploadPolicy.CHAT_ATTACHMENT)))
     async uploadChatFile(
         @UploadedFile() file: any
     ): Promise<ApiResponse<{ url: string }>> {

@@ -9,6 +9,7 @@ import { Roles } from '../../decorators/role.decorator';
 import { Role } from '../../enums/role.enum';
 import { Request } from 'express';
 import { UserFilterDto } from '../user/dto/user-filter.dto';
+import { RequirePermission } from '../../decorators/permission.decorator';
 
 @Controller({
     path: 'site',
@@ -95,6 +96,7 @@ export class SiteFrontendController {
 
     @UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
+    @RequirePermission('dashboard:read')
     @Get('/admin-dashboard')
     async findAdminDashboardData() {
         return await this.service.findAdminDashboardData();
@@ -102,6 +104,7 @@ export class SiteFrontendController {
 
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
+    @RequirePermission('users:read')
     @Get('/customer')
     async findCustomerList(@Query() dto: UserFilterDto) {
         return await this.service.findCustomerList(dto);

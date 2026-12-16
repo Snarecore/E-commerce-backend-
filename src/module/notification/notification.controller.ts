@@ -8,6 +8,7 @@ import {
   UseGuards,
   HttpException,
   HttpStatus,
+    ParseUUIDPipe,
 } from '@nestjs/common';
 import { Request } from 'express';
 import { CONFIG } from '../../utils/config';
@@ -17,7 +18,9 @@ import { JwtAuthGuard } from '../../guards/jwt-auth.guard';
 import { RolesGuard } from '../../guards/role.guard';
 import { Roles } from '../../decorators/role.decorator';
 import { Role } from '../../enums/role.enum';
+import { SkipPermission } from '../../decorators/permission.decorator';
 
+@SkipPermission()
 @Controller({
   path: 'site/notifications',
   version: CONFIG.API_VERSION,
@@ -47,7 +50,7 @@ export class NotificationController {
   @Roles(Role.ADMIN)
   @Patch('admin/:id/read')
   async markAdminNotificationRead(
-    @Param('id') id: string
+    @Param('id', ParseUUIDPipe) id: string
   ): Promise<ApiResponse<boolean>> {
     return await this.service.markAdminNotificationRead(id);
   }
@@ -80,7 +83,7 @@ export class NotificationController {
   @Roles(Role.CUSTOMER)
   @Patch(':id/read')
   async markAsRead(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Req() req: Request
   ): Promise<ApiResponse<boolean>> {
     const userId = (req as any)?.user?.id || (req as any)?.user?.userId;

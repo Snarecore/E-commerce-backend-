@@ -9,8 +9,9 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { getTypeOrmConfig } from './configs/typeorm.config';
 import { AuthModule } from './module/auth/auth.module';
-import { CoreModule } from './module/core/core.module';
 import { RolesModule } from './module/roles/roles.module';
+import { AdminPermissionModule } from './module/admin-permission/admin-permission.module';
+import { PermissionsGuard } from './guards/permission.guard';
 import { UserModule } from './module/user/user.module';
 import { HeroSliderModule } from './module/setting/hero-slider/hero-slider.module';
 import { SpaceModule } from './module/space-module/space.module';
@@ -30,7 +31,6 @@ import { ShopPageCmsModule } from './module/setting/shop/shop-page-cms/shop-page
 import { ContactUsMessageModule } from './module/setting/contact-us/contact-us-message/contact-us-message.module';
 import { ContactPageCmsModule } from './module/setting/contact-us/contact-page-cms/contact-page-cms.module';
 import { RolesGuard } from './guards/role.guard';
-import { JwtAuthModule } from './module/core/jwt/jwt-auth.module';
 import { HeaderFooterCmsModule } from './module/setting/header-footer-cms/header-footer-cms.module';
 import { PaymentsModule } from './module/payments/payments.module';
 import { OrdersModule } from './module/order/order.module';
@@ -42,12 +42,9 @@ import { NotificationModule } from './module/notification/notification.module';
 import { MessageModule } from './module/chat/message/message.module';
 import { ConversationModule } from './module/chat/conversation/conversation.module';
 import { PageMetaModule } from './module/seo/page-meta/page-meta.module';
-import { ScheduleModule } from '@nestjs/schedule';
 import { CourierModule } from './module/courier/courier.module';
 import { ProductSeoModule } from './module/seo/product-meta/product-seo.module';
-import { PolicyOneCmsModule } from './module/setting/policy/policy-one-cms/policy-one-cms.module';
-import { PolicyTwoCmsModule } from './module/setting/policy/policy-two-cms/policy-two-cms.module';
-import { PolicyFourCmsModule } from './module/setting/policy/policy-four-cms/policy-four-cms.module';
+import { PolicyCmsModule } from './module/setting/policy/policy-cms/policy-cms.module';
 import { ProductCommentModule } from './module/inventory/product-comment/product-comment.module';
 import { MailerModule } from '@nestjs-modules/mailer';
 import { join } from 'path';
@@ -57,20 +54,24 @@ import { EmailSettingModule } from './module/setting/email-setting/email-setting
 import { SesModule } from './common/ses/ses.module';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { CustomThrottlerGuard } from './guards/custom-throttler.guard';
+import { CsrfOriginGuard } from './guards/csrf-origin.guard';
 
 import { CouponModule } from './module/coupon/coupon.module';
 import { MegaDiscountModule } from './module/setting/mega-discount/mega-discount.module';
 import { AuditLogModule } from './module/audit-log/audit-log.module';
 import { ProfitReportModule } from './module/profit-report/profit-report.module';
 import { SocketModule } from './module/socket/socket.module';
+import { EventEmitterModule } from '@nestjs/event-emitter';
 import { RiskModule } from './module/risk/risk.module';
 import { InventoryEngineModule } from './module/inventory-engine/inventory-engine.module';
 import { IncompleteCheckoutModule } from './module/incomplete-checkout/incomplete-checkout.module';
 import { AppController } from './app.controller';
+import { backgroundJobModules } from './bootstrap/background-jobs';
 
 @Module({
 	controllers: [AppController],
 	imports: [
+		EventEmitterModule.forRoot(),
 		SocketModule,
 		ThrottlerModule.forRoot({
 			throttlers: [
@@ -114,14 +115,17 @@ import { AppController } from './app.controller';
 				};
 			}
 		}),
-		TypeOrmModule.forRoot(getTypeOrmConfig()),
-		ScheduleModule.forRoot(),
-		JwtAuthModule,
+		// Built after ConfigModule has validated the environment, from the validated values
+		TypeOrmModule.forRootAsync({
+			inject: [ConfigService],
+			useFactory: (config: ConfigService) => getTypeOrmConfig(config),
+		}),
+		...backgroundJobModules(),
 		SpaceModule,
 		AuthModule,
 		UserModule,
-		CoreModule,
 		RolesModule,
+		AdminPermissionModule,
 		HeroSliderModule,
 		PromotionsModule,
 		MainCategoryModule,
@@ -148,9 +152,7 @@ import { AppController } from './app.controller';
 		ConversationModule,
 		PageMetaModule,
 		ProductSeoModule,
-		PolicyOneCmsModule,
-		PolicyTwoCmsModule,
-		PolicyFourCmsModule,
+		PolicyCmsModule,
 		ProductCommentModule,
 		EmailServiceModule,
 		EmailSettingModule,
@@ -172,6 +174,11 @@ import { AppController } from './app.controller';
 			useClass: CustomThrottlerGuard
 		},
 		{
+			// Before authentication: a forged cross-site request is rejected without touching the session
+			provide: APP_GUARD,
+			useClass: CsrfOriginGuard
+		},
+		{
 			provide: APP_GUARD,
 			useClass: JwtAuthGuard
 		},
@@ -179,6 +186,11 @@ import { AppController } from './app.controller';
 			provide: APP_GUARD,
 			useFactory: (reflector) => new RolesGuard(reflector),
 			inject: [Reflector]
+		},
+		{
+			// After RolesGuard: module-level access for restricted admins
+			provide: APP_GUARD,
+			useClass: PermissionsGuard
 		}
 	]
 })

@@ -1,4 +1,5 @@
-import { Controller, Get, Post, Body, Patch, Param, Delete, UseInterceptors, UploadedFiles, Query, UseGuards, Req } from '@nestjs/common';
+import { UploadPolicy, uploadOptions } from '../../../common/upload/upload.policy';
+import { Controller, Get, Post, Body, Patch, Param, Delete, UseInterceptors, UploadedFiles, Query, UseGuards, Req, ParseUUIDPipe } from '@nestjs/common';
 import { FileFieldsInterceptor } from "@nestjs/platform-express";
 import { CONFIG } from '../../../utils/config';
 import { MainCategoryService } from './main-category.service';
@@ -13,7 +14,9 @@ import { JwtAuthGuard } from '../../../guards/jwt-auth.guard';
 import { RolesGuard } from '../../../guards/role.guard';
 import { Roles } from '../../../decorators/role.decorator';
 import { Role } from '../../../enums/role.enum';
+import { PermissionModule } from '../../../decorators/permission.decorator';
 
+@PermissionModule('category')
 @Controller({ path: "main-category", version: CONFIG.API_VERSION })
 export class MainCategoryController {
 	constructor(private readonly service: MainCategoryService) { }
@@ -21,12 +24,10 @@ export class MainCategoryController {
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
 	@Post()
-	@UseInterceptors(FileFieldsInterceptor(
-        [
+	@UseInterceptors(FileFieldsInterceptor([
             { name: "image", maxCount: 1 },
 			{ name: "bannerImage", maxCount: 1 }
-        ]
-    ))
+        ], uploadOptions(UploadPolicy.ADMIN_MEDIA)))
 	async create(
 		@Body() dto: CreateMainCategoryDto,
 		@UploadedFiles() files: {
@@ -49,21 +50,19 @@ export class MainCategoryController {
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
 	@Get(':id')
-	async findOne(@Param('id') id: string): Promise<ApiResponse<MainCategory>> {
+	async findOne(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<MainCategory>> {
 		return await this.service.findOne(id);
 	}
 
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
 	@Patch(':id')
-	@UseInterceptors(FileFieldsInterceptor(
-        [
+	@UseInterceptors(FileFieldsInterceptor([
             { name: "image", maxCount: 1 },
 			{ name: "bannerImage", maxCount: 1 }
-        ]
-    ))
+        ], uploadOptions(UploadPolicy.ADMIN_MEDIA)))
 	async update(
-		@Param('id') id: string, 
+		@Param('id', ParseUUIDPipe) id: string, 
 		@Body() dto: UpdateMainCategoryDto,
 		@UploadedFiles() files: {
             image?: UploadMulterFile,
@@ -76,7 +75,7 @@ export class MainCategoryController {
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
 	@Delete(':id')
-	async remove(@Param('id') id: string): Promise<ApiResponse<boolean>> {
+	async remove(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<boolean>> {
 		return await this.service.remove(id);
 	}
 }

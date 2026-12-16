@@ -1,5 +1,5 @@
 import { FilterDto } from "../../core/dto/filter.dto";
-import { IsOptional } from 'class-validator';
+import { IsIn, IsOptional } from 'class-validator';
 import { OrderStatus, PaymentStatus } from "../../../enums/order-status.enum";
 
 export class OrdersFilterDto extends FilterDto {
@@ -26,4 +26,9 @@ export class OrdersFilterDto extends FilterDto {
 
     @IsOptional()
     paymentMethod?: string;
+
+    /** Archived orders are hidden unless asked for: `include` lists both, `only` just archived. */
+    @IsOptional()
+    @IsIn(['exclude', 'include', 'only'])
+    archived?: 'exclude' | 'include' | 'only';
 }

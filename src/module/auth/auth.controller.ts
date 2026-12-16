@@ -2,6 +2,8 @@ import { Body, Controller, Get, HttpStatus, Post, Req, Res, UploadedFiles, UseGu
 import { AuthService } from './auth.service';
 import { CONFIG } from '../../utils/config';
 import { RegisterDto } from './dto/register.dto';
+import { CreateAdminDto } from './dto/create-admin.dto';
+import { AdminPermissionService } from '../admin-permission/admin-permission.service';
 import { ApiResponse, ResponseUtils } from '../../utils/response.utils';
 import { User } from '../user/entities/user.entity';
 import { LoginDto } from './dto/login.dto';
@@ -15,10 +17,14 @@ import { Throttle } from '@nestjs/throttler';
 import { FirebaseLoginDto } from './dto/firebase-login.dto';
 import { Roles } from '../../decorators/role.decorator';
 import { Role } from '../../enums/role.enum';
+import { RequirePermission, SkipPermission } from '../../decorators/permission.decorator';
 
 @Controller({ path: "auth", version: CONFIG.API_VERSION })
 export class AuthController {
-	constructor(private readonly authService: AuthService) { }
+	constructor(
+		private readonly authService: AuthService,
+		private readonly adminPermissionService: AdminPermissionService
+	) { }
 
 	@Public()
 	@Throttle({ default: { limit: 30, ttl: 60000 } })
@@ -31,12 +37,23 @@ export class AuthController {
 	}
 
 	@Roles(Role.ADMIN)
+	@RequirePermission('admins:create')
 	@Post('admin/register')
 	async adminRegister(
-		@Body() dto: RegisterDto,
+		@Body() dto: CreateAdminDto,
 		@Req() req: Request
 	): Promise<ApiResponse<User>> {
-		return await this.authService.register(dto, req, true);
+		const { superAdmin, roleId, ...account } = dto;
+		// Access is validated against the creator's own before the account exists: a restricted
+		// admin can only hand out roles within their access and never super admin.
+		const adminAccess =
+			account.role === Role.ADMIN
+				? await this.adminPermissionService.resolveAccessForNewAdmin((req.user as { id: string }).id, {
+						superAdmin,
+						roleId
+					})
+				: undefined;
+		return await this.authService.register(account, req, true, adminAccess);
 	}
 
 	@Public()
@@ -77,6 +94,7 @@ export class AuthController {
 
 	@UseGuards(JwtAuthGuard)
 	@Roles(Role.ADMIN)
+	@SkipPermission()
 	@Get('admin/me')
 	async adminMe(@Req() req: any) {
 		return await this.authService.me(req.user);

@@ -1,4 +1,5 @@
-import { Controller, Get, Post, Body, Patch, Param, Delete, UseInterceptors, UploadedFiles, Query, UseGuards, Req } from '@nestjs/common';
+import { UploadPolicy, uploadOptions } from '../../../common/upload/upload.policy';
+import { Controller, Get, Post, Body, Patch, Param, Delete, UseInterceptors, UploadedFiles, Query, UseGuards, Req, ParseUUIDPipe } from '@nestjs/common';
 import { FileFieldsInterceptor } from "@nestjs/platform-express";
 import { CONFIG } from '../../../utils/config';
 import { UploadMulterFile } from '../../space-module/space-service';
@@ -16,7 +17,9 @@ import { Role } from '../../../enums/role.enum';
 import { Public } from '../../../decorators/public.decorator';
 import { Request } from 'express';
 import { UpdateProductStatusDto } from './dto/update-product-status.dto';
+import { PermissionModule } from '../../../decorators/permission.decorator';
 
+@PermissionModule('product')
 @Controller({ path: "product", version: CONFIG.API_VERSION })
 export class ProductController {
 	constructor(private readonly service: ProductService) { }
@@ -24,14 +27,11 @@ export class ProductController {
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
 	@Post()
-	@UseInterceptors(FileFieldsInterceptor(
-        [
+	@UseInterceptors(FileFieldsInterceptor([
             { name: "featuredImage", maxCount: 1 },
 			{ name: 'productImages', maxCount: 5 },
 			{ name: 'fileUrl', maxCount: 1 }
-        ],
-        { limits: { fileSize: 25 * 1024 * 1024 } }
-    ))
+        ], uploadOptions(UploadPolicy.ADMIN_MEDIA)))
 	async create(
 		@Body() dto: CreateProductDto,
 		@UploadedFiles() files: {
@@ -64,29 +64,26 @@ export class ProductController {
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
 	@Get('/admin-product/:id')
-	async findOneForAdmin(@Param('id') id: string): Promise<ApiResponse<ProductInterface>> {
+	async findOneForAdmin(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<ProductInterface>> {
 		return await this.service.findOneForAdmin(id);
 	}
 
 	@Public()
 	@Get(':id')
-	async findOne(@Param('id') id: string): Promise<ApiResponse<ProductInterface>> {
+	async findOne(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<ProductInterface>> {
 		return await this.service.findOne(id);
 	}
 
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
 	@Patch(':id')
-	@UseInterceptors(FileFieldsInterceptor(
-        [
+	@UseInterceptors(FileFieldsInterceptor([
             { name: "featuredImage", maxCount: 1 },
 			{ name: 'productImages', maxCount: 5 },
 			{ name: 'fileUrl', maxCount: 1 }
-        ],
-        { limits: { fileSize: 25 * 1024 * 1024 } }
-    ))
+        ], uploadOptions(UploadPolicy.ADMIN_MEDIA)))
 	async update(
-		@Param('id') id: string, 
+		@Param('id', ParseUUIDPipe) id: string, 
 		@Body() dto: UpdateProductDto,
 		@UploadedFiles() files: {
             featuredImage?: UploadMulterFile,
@@ -101,7 +98,7 @@ export class ProductController {
 	@Roles(Role.ADMIN)
 	@Patch('/update-status/:id')
 	async updateProductStaus(
-		@Param('id') id: string,
+		@Param('id', ParseUUIDPipe) id: string,
 		@Body() dto: UpdateProductStatusDto
 	): Promise<ApiResponse<Product>> {
 		return await this.service.updateProductStaus(id, dto);
@@ -110,7 +107,7 @@ export class ProductController {
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
 	@Delete(':id')
-	async remove(@Param('id') id: string): Promise<ApiResponse<boolean>> {
+	async remove(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<boolean>> {
 		return await this.service.remove(id);
 	}
 }

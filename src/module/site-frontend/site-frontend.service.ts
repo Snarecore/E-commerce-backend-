@@ -1,4 +1,4 @@
-import { HttpException, HttpStatus, Injectable, InternalServerErrorException } from "@nestjs/common";
+import { HttpException, HttpStatus, Injectable, InternalServerErrorException, Logger } from "@nestjs/common";
 import { ResponseUtils } from '../../utils/response.utils';
 import { MainCategoryRepository } from "../inventory/main-category/main-category.repository";
 import { FirstCategoryRepository } from "../inventory/first-category/first-category.repository";
@@ -36,9 +36,12 @@ import { PageMetaRepository } from "../seo/page-meta/page-meta.repository";
 import { toSafeProduct } from "../../utils/safe-product.util";
 import { ProductSeoRepository } from "../seo/product-meta/product-seo.repository";
 import { omit, omitMany } from "../../utils/helper.utils";
+import { resolvePagination } from '../../utils/pagination.util';
 
 @Injectable()
 export class SiteFrontendService {
+    private readonly logger = new Logger(SiteFrontendService.name);
+
     constructor(
         private readonly mainCategoryRepository: MainCategoryRepository,
         private readonly firstCategoryRepository: FirstCategoryRepository,
@@ -291,9 +294,7 @@ export class SiteFrontendService {
     async findProductList(dto: ProductFilterDto) {
         try {
             const megaDiscount = await this.megaDiscountRepository.getSingleton();
-            const page = dto.page ? Number(dto.page) : 1;
-            const limit = dto.limit ? Number(dto.limit) : 10;
-            const skip = (page - 1) * limit;
+            const { page, limit, skip } = resolvePagination(dto.page, dto.limit);
 
             const qb = this.productRepository.createQueryBuilder('product')
                 .where('product.isDeleted = false')
@@ -692,6 +693,7 @@ export class SiteFrontendService {
                     sales: Number(r.sales) || 0
                 }));
             } catch (err) {
+                this.logger.warn(`Dashboard widget 'topCategories' failed: ${err instanceof Error ? err.message : String(err)}`);
                 topCategories = [];
             }
 
@@ -702,7 +704,8 @@ export class SiteFrontendService {
                         category: c.name,
                         sales: 0
                     }));
-                } catch {
+                } catch (err) {
+                    this.logger.warn(`Dashboard widget 'fallbackCategories' failed: ${err instanceof Error ? err.message : String(err)}`);
                     topCategories = [];
                 }
             }
@@ -723,7 +726,8 @@ export class SiteFrontendService {
                     GROUP BY DATE_FORMAT(createdAt, '%Y-%m')
                     ORDER BY month ASC
                 `, [currentYear]);
-            } catch {
+            } catch (err) {
+                this.logger.warn(`Dashboard widget 'monthlySales' failed: ${err instanceof Error ? err.message : String(err)}`);
                 monthlySalesRaw = [];
             }
 
@@ -741,7 +745,8 @@ export class SiteFrontendService {
                     GROUP BY DATE_FORMAT(o.createdAt, '%Y-%m')
                     ORDER BY month ASC
                 `, [currentYear]);
-            } catch {
+            } catch (err) {
+                this.logger.warn(`Dashboard widget 'monthlyCommissions' failed: ${err instanceof Error ? err.message : String(err)}`);
                 monthlyCommissionsRaw = [];
             }
 
@@ -771,7 +776,8 @@ export class SiteFrontendService {
                       AND YEAR(createdAt) = ?
                     GROUP BY MONTH(createdAt)
                 `, [currentYear]);
-            } catch {
+            } catch (err) {
+                this.logger.warn(`Dashboard widget 'customerRegistrations' failed: ${err instanceof Error ? err.message : String(err)}`);
                 customerRegRaw = [];
             }
 
@@ -791,7 +797,8 @@ export class SiteFrontendService {
                       AND YEAR(createdAt) = ?
                     GROUP BY MONTH(createdAt)
                 `, [currentYear]);
-            } catch {
+            } catch (err) {
+                this.logger.warn(`Dashboard widget 'orderVolume' failed: ${err instanceof Error ? err.message : String(err)}`);
                 orderVolumeRaw = [];
             }
 
@@ -814,7 +821,7 @@ export class SiteFrontendService {
                     currentWeekEarnings = Number(weeklyEarningsRaw[0].currentWeekEarnings) || 0;
                     previousWeekEarnings = Number(weeklyEarningsRaw[0].previousWeekEarnings) || 0;
                 }
-            } catch {}
+            } catch (err) { this.logger.warn(`Dashboard widget 'weeklyEarnings' failed: ${err instanceof Error ? err.message : String(err)}`); }
 
             let weeklyPercentageChange = 0;
             if (previousWeekEarnings > 0) {
@@ -841,7 +848,7 @@ export class SiteFrontendService {
                     ORDER BY sales DESC
                     LIMIT 5
                 `);
-            } catch {}
+            } catch (err) { this.logger.warn(`Dashboard widget 'bestSellers' failed: ${err instanceof Error ? err.message : String(err)}`); }
 
             const payload = {
                 totalProducts: totalProducts,
@@ -885,8 +892,8 @@ export class SiteFrontendService {
 
             return ResponseUtils.successResponseHandler(200, 'Data retrieved successfully.', 'data', safeCustomerList ?? []);
         } catch (error: unknown) {
-            const errorMessage = error instanceof Error ? error.message : 'Internal Server Error';
-            throw new HttpException(errorMessage, HttpStatus.INTERNAL_SERVER_ERROR);
+            // HttpExceptions keep their status; anything else is logged and masked by the global filter
+            throw error;
         }
     }
 }

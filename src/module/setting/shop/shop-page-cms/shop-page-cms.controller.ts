@@ -1,3 +1,4 @@
+import { UploadPolicy, uploadOptions } from '../../../../common/upload/upload.policy';
 import { Controller, Get, Post, Body, UseInterceptors, UploadedFiles, UseGuards } from '@nestjs/common';
 import { CONFIG } from '../../../../utils/config';
 import { ApiResponse } from '../../../../utils/response.utils';
@@ -11,7 +12,9 @@ import { JwtAuthGuard } from '../../../../guards/jwt-auth.guard';
 import { RolesGuard } from '../../../../guards/role.guard';
 import { Roles } from '../../../../decorators/role.decorator';
 import { Role } from '../../../../enums/role.enum';
+import { PermissionModule } from '../../../../decorators/permission.decorator';
 
+@PermissionModule('shop_page_cms', { POST: 'update' })
 @Controller({ path: "shop-page-cms", version: CONFIG.API_VERSION })
 export class ShopPageCmsController {
 	constructor(private readonly service: ShopPageCmsService) { }
@@ -19,11 +22,9 @@ export class ShopPageCmsController {
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
 	@Post()
-	@UseInterceptors(FileFieldsInterceptor(
-        [
+	@UseInterceptors(FileFieldsInterceptor([
             { name: "bannerImage", maxCount: 1 }
-        ]
-    ))
+        ], uploadOptions(UploadPolicy.ADMIN_MEDIA)))
 	async updateOrCreateData(
 		@Body() dto: UpdateShopPageCmsDto,
 		@UploadedFiles() files: {

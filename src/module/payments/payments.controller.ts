@@ -8,6 +8,7 @@ import {
     Get,
     Query,
     Param,
+    ParseUUIDPipe,
     Req,
     Res,
     BadRequestException,
@@ -26,18 +27,22 @@ import { Role } from '../../enums/role.enum';
 import { CONFIG } from '../../utils/config';
 import { SslcommerzInitDto } from './dto/sslcommerz-init.dto';
 import { PaymentFilterDto } from './dto/payment-filter.dto';
+import { AdminPaymentReviewDto } from './dto/admin-payment-review.dto';
+import { AdminPaymentListQueryDto, AdminRefundActionDto, InitiateAdminRefundDto, StripeInitDto } from './dto/admin-refund.dto';
 import { PaymentsService } from './payments.service';
 import { PaymentConfirmationService } from './services/payment-confirmation.service';
 import { PaymentWebhookInboxService } from './services/payment-webhook-inbox.service';
 import { PaymentEventSource, PaymentGateway } from './enums/payment.enum';
 import { OptionalJwtAuthGuard } from '../../guards/optional-jwt-auth.guard';
 import { GUEST_ORDER_TOKEN_HEADER } from '../order/utils/order-access.policy';
+import { PermissionModule } from '../../decorators/permission.decorator';
 
 interface RequestWithRawBody extends Request {
     rawBody?: Buffer;
     user?: any;
 }
 
+@PermissionModule('payments', { POST: 'update' })
 @Controller({ path: 'payments', version: CONFIG.API_VERSION })
 export class PaymentsController {
     constructor(
@@ -63,13 +68,10 @@ export class PaymentsController {
     @UseGuards(OptionalJwtAuthGuard)
     @Post('stripe/init')
     async initiateStripe(
-        @Body() body: { orderId: string },
+        @Body() body: StripeInitDto,
         @Headers(GUEST_ORDER_TOKEN_HEADER) guestToken: string | undefined,
         @Req() req: RequestWithRawBody
     ): Promise<{ clientSecret: string; orderId: string; tranId: string }> {
-        if (!body?.orderId) {
-            throw new BadRequestException('orderId is required to initialize Stripe payment.');
-        }
         return this.paymentsService.initiateStripePayment(body.orderId, req.user, guestToken);
     }
 
@@ -139,10 +141,22 @@ export class PaymentsController {
                 body
             );
 
-            const targetOrderId = result.humanOrderId || result.orderId || tranId;
-            res.redirect(303, `${frontendUrl}/order-confirmation/${targetOrderId}?payment=success`);
+            const targetOrderId =
+                result.humanOrderId || result.orderId || (await this.paymentConfirmationService.resolveOrderRefForTranId(tranId));
+            if (!targetOrderId) {
+                res.redirect(303, `${frontendUrl}/cart?error=payment_processing_or_review`);
+                return;
+            }
+            res.redirect(303, `${frontendUrl}/order-confirmation/${encodeURIComponent(targetOrderId)}?payment=success`);
         } catch {
-            res.redirect(303, `${frontendUrl}/order-confirmation/${tranId}?payment=processing_or_review`);
+            // Confirmation could not finish (held for review, gateway timeout, ...). The webhook and
+            // reconciliation finish it later; send the customer to their order, never to the tranId.
+            const orderRef = await this.paymentConfirmationService.resolveOrderRefForTranId(tranId);
+            if (orderRef) {
+                res.redirect(303, `${frontendUrl}/order-confirmation/${encodeURIComponent(orderRef)}?payment=processing_or_review`);
+            } else {
+                res.redirect(303, `${frontendUrl}/cart?error=payment_processing_or_review`);
+            }
         }
     }
 
@@ -157,7 +171,7 @@ export class PaymentsController {
     ): Promise<void> {
         const tranId = body?.tran_id;
         const frontendUrl = this.getFrontendBaseUrl(body?.value_a);
-        let targetId = tranId || '';
+        let targetId: string = tranId || '';
 
         if (tranId) {
             const failResult = await this.paymentConfirmationService.handleFailedAttempt(
@@ -172,7 +186,14 @@ export class PaymentsController {
             }
         }
 
-        res.redirect(303, `${frontendUrl}/order-confirmation/${targetId}?payment=failed`);
+        if (targetId === tranId) {
+            targetId = (await this.paymentConfirmationService.resolveOrderRefForTranId(tranId)) || '';
+        }
+        if (!targetId) {
+            res.redirect(303, `${frontendUrl}/cart?error=payment_failed`);
+            return;
+        }
+        res.redirect(303, `${frontendUrl}/order-confirmation/${encodeURIComponent(targetId)}?payment=failed`);
     }
 
     /**
@@ -186,7 +207,7 @@ export class PaymentsController {
     ): Promise<void> {
         const tranId = body?.tran_id;
         const frontendUrl = this.getFrontendBaseUrl(body?.value_a);
-        let targetId = tranId || '';
+        let targetId: string = tranId || '';
 
         if (tranId) {
             const cancelResult = await this.paymentConfirmationService.handleCancelledAttempt(
@@ -201,7 +222,14 @@ export class PaymentsController {
             }
         }
 
-        res.redirect(303, `${frontendUrl}/order-confirmation/${targetId}?payment=cancelled`);
+        if (targetId === tranId) {
+            targetId = (await this.paymentConfirmationService.resolveOrderRefForTranId(tranId)) || '';
+        }
+        if (!targetId) {
+            res.redirect(303, `${frontendUrl}/cart?error=payment_cancelled`);
+            return;
+        }
+        res.redirect(303, `${frontendUrl}/order-confirmation/${encodeURIComponent(targetId)}?payment=cancelled`);
     }
 
     /**
@@ -303,7 +331,7 @@ export class PaymentsController {
     @Get('admin/refunds')
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
-    async getAllRefunds(@Query() query: any) {
+    async getAllRefunds(@Query() query: AdminPaymentListQueryDto) {
         return this.paymentsService.getAllRefunds(query);
     }
 
@@ -325,7 +353,7 @@ export class PaymentsController {
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     async initiateAdminRefund(
-        @Body() body: { paymentId: string; amount: number; reason: string; idempotencyKey?: string },
+        @Body() body: InitiateAdminRefundDto,
         @Req() req: RequestWithRawBody
     ) {
         const adminUserId = req.user?.id || 'admin-system';
@@ -345,8 +373,8 @@ export class PaymentsController {
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     async adminRefundAction(
-        @Param('refundId') refundId: string,
-        @Body() body: { action: 'MARK_SUCCEEDED' | 'MARK_FAILED'; reason: string },
+        @Param('refundId', ParseUUIDPipe) refundId: string,
+        @Body() body: AdminRefundActionDto,
         @Req() req: RequestWithRawBody
     ) {
         const adminUserId = req.user?.id || 'admin-system';
@@ -382,16 +410,17 @@ export class PaymentsController {
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     async adminReview(
-        @Param('paymentId') paymentId: string,
-        @Body() body: { action: 'APPROVE' | 'REJECT' | 'HOLD'; reason: string },
+        @Param('paymentId', ParseUUIDPipe) paymentId: string,
+        @Body() body: AdminPaymentReviewDto,
         @Req() req: RequestWithRawBody
     ) {
         const adminUserId = req.user?.id || 'admin-system';
         return this.paymentsService.adminReviewAction(
             paymentId,
             body.action,
-            body.reason || 'Admin manual review',
-            adminUserId
+            body.reason,
+            adminUserId,
+            { externalRefundReference: body.externalRefundReference }
         );
     }
 
@@ -402,7 +431,7 @@ export class PaymentsController {
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     async adminReconcile(
-        @Param('paymentId') paymentId: string,
+        @Param('paymentId', ParseUUIDPipe) paymentId: string,
         @Req() req: RequestWithRawBody
     ) {
         return this.paymentsService.adminVerifiedReconciliation(paymentId, req.user);
@@ -414,7 +443,7 @@ export class PaymentsController {
     @Get('admin/outbox/dead-letter')
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
-    async getOutboxDeadLetterEvents(@Query() query: any) {
+    async getOutboxDeadLetterEvents(@Query() query: AdminPaymentListQueryDto) {
         return this.paymentsService.getOutboxDeadLetterEvents(query);
     }
 
@@ -425,7 +454,7 @@ export class PaymentsController {
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     async replayOutboxEvent(
-        @Param('eventId') eventId: string,
+        @Param('eventId', ParseUUIDPipe) eventId: string,
         @Req() req: RequestWithRawBody
     ) {
         return this.paymentsService.replayOutboxEvent(eventId, req.user);

@@ -8,7 +8,8 @@ import { ProductInterface } from './type/product.type';
 import { Product } from './entities/product.entity';
 import { UpdateProductDto } from './dto/update-product.dto';
 import { ProductImageGalleryRepository } from '../product-image-gallery/product-image-gallery.repository';
-import { Between, FindOptionsOrder, ILike, In, LessThanOrEqual, MoreThan, MoreThanOrEqual } from 'typeorm';
+import { ProductImageGallery } from '../product-image-gallery/entities/product-image-gallery.entity';
+import { Between, DataSource, EntityManager, EntityTarget, FindOptionsOrder, ILike, In, LessThanOrEqual, MoreThan, MoreThanOrEqual } from 'typeorm';
 import { ProductFilter } from './type/product-filter.type';
 import { ProductFilterDto } from './dto/product-filter.dto';
 import { UpdateProductStatusDto } from './dto/update-product-status.dto';
@@ -17,6 +18,13 @@ import { AuditLogService } from '../../audit-log/audit-log.service';
 import { AuditAction } from '../../audit-log/constants/audit-action.enum';
 import { AuditModule } from '../../audit-log/constants/audit-module.enum';
 import { AuditTargetType } from '../../audit-log/constants/audit-target-type.enum';
+import { sanitizeRichText } from '../../../utils/html-sanitizer.util';
+import { UniqueCodeGeneratorService } from '../../unique-code-generator/unique-code-generator.service';
+import { MainCategory } from '../main-category/entities/main-category.entity';
+import { FirstCategory } from '../first-category/entities/first-category.entity';
+import { SecondCategory } from '../second-category/entities/second-category.entity';
+import { resolvePagination } from '../../../utils/pagination.util';
+import { planCatalogSizeEdit } from './stock/catalog-size-edit';
 
 @Injectable()
 export class ProductService {
@@ -53,8 +61,51 @@ export class ProductService {
         private readonly spaceService: SpaceService,
         private readonly repository: ProductRepository,
         private readonly productImageGalleryRepository: ProductImageGalleryRepository,
+        private readonly dataSource: DataSource,
+        private readonly uniqueCodeGeneratorService: UniqueCodeGeneratorService,
         @Optional() private readonly auditLogService?: AuditLogService
     ) {}
+
+    /**
+     * Server-owned catalogue fields, applied on create and update alike:
+     * - description/summary are sanitised (they are rendered as HTML on the storefront and admin);
+     * - category names come from the category tables, never from the request;
+     * - the SKU is generated when missing and must be unique.
+     */
+    private async prepareCatalogFields(dto: CreateProductDto | UpdateProductDto, productId?: string): Promise<void> {
+        if (dto.description !== undefined) dto.description = sanitizeRichText(dto.description) ?? undefined;
+        if (dto.summary !== undefined) dto.summary = sanitizeRichText(dto.summary) ?? undefined;
+
+        const categories: Array<[keyof CreateProductDto, keyof CreateProductDto, EntityTarget<{ id: string; name: string }>, string]> = [
+            ['mainCategoryId', 'mainCategoryName', MainCategory, 'Main category'],
+            ['firstCategoryId', 'firstCategoryName', FirstCategory, 'First category'],
+            ['secondCategoryId', 'secondCategoryName', SecondCategory, 'Second category'],
+        ];
+        for (const [idField, nameField, entity, label] of categories) {
+            const id = dto[idField] as string | undefined;
+            if (!id) continue;
+            const category = await this.dataSource.getRepository(entity).findOne({ where: { id } as never, select: ['id', 'name'] as never });
+            if (!category) throw new HttpException(`${label} "${id}" does not exist.`, HttpStatus.BAD_REQUEST);
+            (dto as Record<string, unknown>)[nameField] = category.name;
+        }
+
+        const requestedSku = dto.sku?.trim();
+        if (!requestedSku) {
+            if (!productId) dto.sku = await this.uniqueCodeGeneratorService.getUniqueProductCode();
+            else delete dto.sku;
+            return;
+        }
+        dto.sku = requestedSku;
+        const clash = await this.dataSource
+            .getRepository(Product)
+            .createQueryBuilder('product')
+            .where('product.sku = :sku', { sku: requestedSku })
+            .andWhere(productId ? 'product.id <> :productId' : '1 = 1', { productId })
+            // Deleted products still hold their SKU (the DB index is unique across all rows)
+            .withDeleted()
+            .getOne();
+        if (clash) throw new HttpException(`SKU "${requestedSku}" is already used by "${clash.name}".`, HttpStatus.CONFLICT);
+    }
 
     async create(
         dto: CreateProductDto,
@@ -66,6 +117,7 @@ export class ProductService {
         userData: any
     ): Promise<ApiResponse<ProductInterface>> {
         try {
+            await this.prepareCatalogFields(dto);
             const slug = await this.generateUniqueSlug(dto.name);
             dto.slug = slug;
 
@@ -87,40 +139,35 @@ export class ProductService {
                 fileUrlPromise = this.spaceService.uploadFile(files.fileUrl[0], 'product');
             }
 
-            const [uploadedFeaturedImage, uploadedFileUrl] = await Promise.all([
+            const galleryPromise: Promise<(string | undefined)[]> = files?.productImages?.length
+                ? Promise.all(files.productImages.map((image) => this.spaceService.uploadFile(image, 'product')))
+                : Promise.resolve([]);
+
+            // Uploads run before the transaction so no DB lock is held during network I/O.
+            const [uploadedFeaturedImage, uploadedFileUrl, uploadedGallery] = await Promise.all([
                 featuredImagePromise,
-                fileUrlPromise
+                fileUrlPromise,
+                galleryPromise
             ]);
 
             if (uploadedFeaturedImage) dto.featuredImage = uploadedFeaturedImage;
             if (uploadedFileUrl) dto.fileUrl = uploadedFileUrl;
+            const galleryUrls = uploadedGallery.filter((url): url is string => Boolean(url));
 
-            const output = (await this.repository.create({ ...dto, slug, isApprove: true, status: true })) as Product | null;
-            if (!output) {
-                throw new HttpException(
-                    'Something went wrong! Please try again.',
-                    HttpStatus.INTERNAL_SERVER_ERROR
-                );
-            }
-
-            if (files?.productImages?.length) {
-                const uploadedImages = await Promise.all(
-                    files.productImages.map((image) => this.spaceService.uploadFile(image, 'product'))
-                );
-
-                const galleryRecords = uploadedImages
-                    .filter((url): url is string => Boolean(url))
-                    .map((url) => ({
-                        productId: output.id,
-                        imageUrl: url
-                    }));
-
-                if (galleryRecords.length > 0) {
-                    await Promise.all(
-                        galleryRecords.map((record) => this.productImageGalleryRepository.create(record))
+            // Product and its gallery are written together: either both exist or neither does.
+            const output = await this.dataSource.transaction(async (manager) => {
+                const now = new Date();
+                const product = await manager.save(
+                    manager.create(Product, { ...dto, slug, isApprove: true, status: true, createdAt: now, updatedAt: now } as any)
+                ) as unknown as Product;
+                if (galleryUrls.length > 0) {
+                    await manager.insert(
+                        ProductImageGallery,
+                        galleryUrls.map((imageUrl) => ({ productId: product.id, imageUrl, createdAt: now, updatedAt: now }))
                     );
                 }
-            }
+                return product;
+            });
 
             if (this.auditLogService && output) {
                 this.auditLogService.createAsyncLog({
@@ -148,8 +195,8 @@ export class ProductService {
 
             return ResponseUtils.successResponseHandler(201, 'Data saved successfully.', 'data', output);
         } catch (error: unknown) {
-            const errorMessage = error instanceof Error ? error.message : 'Internal Server Error';
-            throw new HttpException(errorMessage, HttpStatus.INTERNAL_SERVER_ERROR);
+            // HttpExceptions keep their status; anything else is logged and masked by the global filter
+            throw error;
         }
     }
 
@@ -157,9 +204,7 @@ export class ProductService {
         dto: ProductFilterDto
     ): Promise<ApiResponse<{ data: ProductInterface[]; total: number; page: number; limit: number; pageCount: number; }>> {
         try {
-            const page = dto.page ? Number(dto.page) : 1;
-            const limit = dto.limit ? Number(dto.limit) : 10;
-            const skip = (page - 1) * limit;
+            const { page, limit, skip } = resolvePagination(dto.page, dto.limit);
 
             const qb = this.repository.createQueryBuilder('product')
                 .where('product.isDeleted = false')
@@ -274,8 +319,8 @@ export class ProductService {
                 payload
             );
         } catch (error: unknown) {
-            const errorMessage = error instanceof Error ? error.message : 'Internal Server Error';
-            throw new HttpException(errorMessage, HttpStatus.INTERNAL_SERVER_ERROR);
+            // HttpExceptions keep their status; anything else is logged and masked by the global filter
+            throw error;
         }
     }
 
@@ -371,8 +416,8 @@ export class ProductService {
 
             return ResponseUtils.successResponseHandler(200, 'Data retrieved successfully.', 'data', payload);
         } catch (error: unknown) {
-            const errorMessage = error instanceof Error ? error.message : 'Internal Server Error';
-            throw new HttpException(errorMessage, HttpStatus.INTERNAL_SERVER_ERROR);
+            // HttpExceptions keep their status; anything else is logged and masked by the global filter
+            throw error;
         }
     }
 
@@ -402,8 +447,8 @@ export class ProductService {
                 payload
             );
         } catch (error: unknown) {
-            const errorMessage = error instanceof Error ? error.message : 'Internal Server Error';
-            throw new HttpException(errorMessage, HttpStatus.INTERNAL_SERVER_ERROR);
+            // HttpExceptions keep their status; anything else is logged and masked by the global filter
+            throw error;
         }
     }
 
@@ -432,8 +477,8 @@ export class ProductService {
                 payload
             );
         } catch (error: unknown) {
-            const errorMessage = error instanceof Error ? error.message : 'Internal Server Error';
-            throw new HttpException(errorMessage, HttpStatus.INTERNAL_SERVER_ERROR);
+            // HttpExceptions keep their status; anything else is logged and masked by the global filter
+            throw error;
         }
     }
 
@@ -452,18 +497,20 @@ export class ProductService {
                 throw new HttpException('Data does not exist!', HttpStatus.BAD_REQUEST);
             }
 
+            await this.prepareCatalogFields(dto, id);
+
             if (dto.name) {
                 const slug = await this.generateUniqueSlug(dto.name, id);
                 dto.slug = slug;
             }
 
-            if (dto.sizeStock && typeof dto.sizeStock === 'object') {
-                const totalQty = Object.values(dto.sizeStock).reduce((sum, q) => sum + (Number(q) || 0), 0);
-                dto.quantity = totalQty;
-                if (!dto.sizesString) {
-                    dto.sizesString = Object.keys(dto.sizeStock).join(',');
-                }
-            }
+            // Stock is never set by a catalogue edit (the form's numbers are stale); only the set of
+            // offered sizes may change, applied to the row-locked current stock.
+            const requestedStock = { quantity: dto.quantity, sizeStock: dto.sizeStock };
+            const productIsSized = Boolean(output.sizeStock && typeof output.sizeStock === 'object') || dto.sizeStock !== undefined;
+            delete dto.quantity;
+            delete dto.sizeStock;
+            if (productIsSized) delete dto.sizesString;
 
             let featuredImagePromise: Promise<string | undefined> = Promise.resolve(output.featuredImage);
             if (files?.featuredImage?.[0]) {
@@ -495,16 +542,6 @@ export class ProductService {
             const validNewProductImages = (uploadedProductImages || []).filter((url): url is string => Boolean(url));
             const finalProductImages = [...existingImages, ...validNewProductImages];
 
-            await this.productImageGalleryRepository.deleteByQuery({ productId: id });
-            await Promise.all(
-                finalProductImages.map((imageUrl) =>
-                    this.productImageGalleryRepository.create({
-                        productId: id,
-                        imageUrl
-                    })
-                )
-            );
-
             const { existingProductImages, sizes, productImages, ...payload } = dto as any;
             if (!payload.vendorId || payload.vendorId === 'undefined' || payload.vendorId === 'null') {
                 delete payload.vendorId;
@@ -512,7 +549,24 @@ export class ProductService {
             if (!payload.vendorName || payload.vendorName === 'undefined' || payload.vendorName === 'null') {
                 delete payload.vendorName;
             }
-            const response = await this.repository.update(id, payload);
+
+            // Size edit, gallery replacement and the product row commit together, so a failure
+            // part-way can no longer leave the product without its images.
+            const { staleStockIgnored } = await this.dataSource.transaction(async (manager) => {
+                const sizeResult = await this.applyCatalogSizeEdit(manager, id, requestedStock);
+                await manager.delete(ProductImageGallery, { productId: id });
+                if (finalProductImages.length > 0) {
+                    const now = new Date();
+                    await manager.insert(
+                        ProductImageGallery,
+                        finalProductImages.map((imageUrl: string) => ({ productId: id, imageUrl, createdAt: now, updatedAt: now }))
+                    );
+                }
+                await manager.update(Product, id, payload);
+                return sizeResult;
+            });
+
+            const response = await this.repository.findOne(id);
             if (!response) {
                 throw new HttpException(
                     'Something went wrong! Please try again.',
@@ -545,11 +599,32 @@ export class ProductService {
                 });
             }
 
-            return ResponseUtils.successResponseHandler(200, 'Data updated successfully.', 'data', response);
+            const message = staleStockIgnored
+                ? 'Product updated. Stock quantities were not changed: use Stock Adjustment to change stock.'
+                : 'Data updated successfully.';
+            return ResponseUtils.successResponseHandler(200, message, 'data', response);
         } catch (error: unknown) {
-            const errorMessage = error instanceof Error ? error.message : 'Internal Server Error';
-            throw new HttpException(errorMessage, HttpStatus.INTERNAL_SERVER_ERROR);
+            // HttpExceptions keep their status; anything else is logged and masked by the global filter
+            throw error;
         }
+    }
+
+    /**
+     * Applies a change to the offered sizes under a row lock, from the stock as it is now (never
+     * from the edit form's copy). See planCatalogSizeEdit for the rules.
+     */
+    private async applyCatalogSizeEdit(
+        manager: EntityManager,
+        id: string,
+        requested: { quantity?: unknown; sizeStock?: unknown }
+    ): Promise<{ staleStockIgnored: boolean }> {
+        const locked = await manager.findOne(Product, { where: { id }, lock: { mode: 'pessimistic_write' } });
+        if (!locked) throw new HttpException('Data does not exist!', HttpStatus.BAD_REQUEST);
+        const plan = planCatalogSizeEdit({ quantity: locked.quantity, sizeStock: locked.sizeStock }, requested);
+        if (plan.sizeStock !== undefined) {
+            await manager.update(Product, id, { sizeStock: plan.sizeStock, sizesString: plan.sizesString as any });
+        }
+        return { staleStockIgnored: plan.staleStockIgnored };
     }
 
     async updateProductStaus(id: string, dto: UpdateProductStatusDto): Promise<ApiResponse<Product>> {
@@ -580,8 +655,8 @@ export class ProductService {
             const result = response !== null;
             return ResponseUtils.deleteResponseHandler(200, 'Data deleted successfully.', result);
         } catch (error: unknown) {
-            const errorMessage = error instanceof Error ? error.message : 'Internal Server Error';
-            throw new HttpException(errorMessage, HttpStatus.INTERNAL_SERVER_ERROR);
+            // HttpExceptions keep their status; anything else is logged and masked by the global filter
+            throw error;
         }
     }
 

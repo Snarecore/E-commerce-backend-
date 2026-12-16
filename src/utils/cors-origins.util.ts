@@ -20,7 +20,7 @@ export function normalizeOrigin(value: string): string {
     return value.trim().replace(/\/+$/, '').toLowerCase();
 }
 
-function splitList(value: string | undefined): string[] {
+export function splitList(value: string | undefined): string[] {
     return (value || '')
         .split(',')
         .map(normalizeOrigin)
@@ -37,7 +37,9 @@ function splitList(value: string | undefined): string[] {
  */
 export function getAllowedOrigins(): string[] {
     const configured = splitList(process.env.ALLOWED_ORIGINS);
-    const base = configured.length > 0 ? configured : DEFAULT_DEV_ORIGINS.map(normalizeOrigin);
+    // Production never falls back to localhost; env validation requires ALLOWED_ORIGINS there.
+    const isProd = process.env.NODE_ENV === 'production';
+    const base = configured.length > 0 || isProd ? configured : DEFAULT_DEV_ORIGINS.map(normalizeOrigin);
     const extra = [
         process.env.FRONTEND_URL,
         process.env.ADMIN_URL,

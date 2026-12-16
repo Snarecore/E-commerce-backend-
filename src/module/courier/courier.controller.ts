@@ -20,10 +20,12 @@ import {
     SettleCodDto,
     ShipmentListFilterDto
 } from './dto/shipment-actions.dto';
+import { PermissionModule, RequirePermission } from '../../decorators/permission.decorator';
 
 /** Admin-only courier operations. */
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(Role.ADMIN)
+@PermissionModule('courier', { POST: 'update' })
 @Controller({ path: 'courier', version: CONFIG.API_VERSION })
 export class CourierController {
     constructor(
@@ -52,6 +54,7 @@ export class CourierController {
     }
 
     /** Queues up to 50 orders; the worker books them in the background. */
+    @RequirePermission('courier:create')
     @Post('shipments/bulk')
     async bulkCreate(@Body() dto: BulkCreateShipmentsDto, @Req() req: Request) {
         const results = await this.shipmentService.requestDispatchBulk(dto.orderIds, req.user as any);
@@ -80,6 +83,7 @@ export class CourierController {
     }
 
     /** Books the order with Steadfast. Persists first, then makes one immediate attempt; the worker retries. */
+    @RequirePermission('courier:create')
     @Post('orders/:orderId/shipments')
     async create(
         @Param('orderId', new ParseUUIDPipe()) orderId: string,

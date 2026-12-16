@@ -7,7 +7,9 @@ import { Role } from '../../enums/role.enum';
 import { ProfitReportService } from './profit-report.service';
 import { ProfitReportFilterDto } from './dto/profit-report-filter.dto';
 import { CONFIG } from '../../utils/config';
+import { PermissionModule } from '../../decorators/permission.decorator';
 
+@PermissionModule('profit_report')
 @Controller({ path: 'reports/profit', version: CONFIG.API_VERSION })
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(Role.ADMIN)

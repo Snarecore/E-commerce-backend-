@@ -3,7 +3,7 @@ import { HttpException, HttpStatus, Injectable, Logger, OnModuleInit, Optional }
 import { ConfigService } from '@nestjs/config';
 import { ResponseUtils, ApiResponse } from '../../utils/response.utils';
 import * as crypto from 'crypto';
-import { Between, DataSource, FindOptionsOrder, In, LessThanOrEqual, MoreThanOrEqual, Like, Not } from 'typeorm';
+import { Between, DataSource, FindOptionsOrder, In, LessThanOrEqual, MoreThanOrEqual, Like, Not, QueryRunner } from 'typeorm';
 import { Shipment } from '../courier/entities/shipment.entity';
 import { CUSTOMER_SHIPMENT_LABELS, ShipmentStatus } from '../courier/enums/shipment-status.enum';
 import { OrdersRepository } from './order.repository';
@@ -31,6 +31,10 @@ import { MegaDiscountRepository, SINGLETON_MEGA_DISCOUNT_ID } from '../setting/m
 import { MegaDiscount } from '../setting/mega-discount/entities/mega-discount.entity';
 import { GuestTokenUtil } from './utils/guest-token.util';
 import { getStoreCurrency } from '../../configs/store-currency';
+import { orderConfirmationDeadline } from '../../configs/order-confirmation-window';
+import { OrderConfirmationSource, OrderConfirmationStatus } from './enums/order-confirmation.enum';
+import { UnpaidOrderCancellationService } from './cancellation/unpaid-order-cancellation.service';
+import { AdminPermissionService } from '../admin-permission/admin-permission.service';
 import { resolveOrderAccess, toCustomerOrderView } from './utils/order-access.policy';
 import { PaymentAttemptStatus } from '../payments/enums/payment.enum';
 import { VerificationConsumptionService } from '../checkout-verification/services/verification-consumption.service';
@@ -75,18 +79,31 @@ const RESTOCKED_STATUS_GROUP = new Set([
     OrderStatus.FAILED
 ]);
 
+/** Statuses that move a pending order into fulfilment. */
+const ORDER_FORWARD_STATUSES = new Set<string>([OrderStatus.ORDER_PLACED, OrderStatus.PROCESSING, OrderStatus.SHIPPED]);
+
+/** Finished orders: nothing left to fulfil, pay or restock automatically, so they may be archived. */
+const ARCHIVABLE_ORDER_STATUSES = new Set<OrderStatus>([
+    OrderStatus.CANCELLED,
+    OrderStatus.REJECTED,
+    OrderStatus.FAILED,
+    OrderStatus.DELIVERED,
+    OrderStatus.COMPLETED,
+    OrderStatus.RETURNED
+]);
+
 import { SocketService } from '../socket/socket.service';
 import { SocketEvent, SOCKET_ROOMS } from '../socket/socket.constants';
 import { BlacklistService } from '../risk/services/blacklist.service';
-import {
-    BlacklistEntity,
-    BlacklistStatusEnum,
-    BlacklistSubjectTypeEnum,
-    BlacklistSeverityEnum
-} from '../risk/entity/blacklist.entity';
 import { EmailService } from '../email-service/email-sender.service';
 import { InventoryEngineService } from '../inventory-engine/services/inventory-engine.service';
 import { StockMovementType, StockReferenceType } from '../../enums/stock-movement.enum';
+import { releaseOrderStock, toReleaseMovements } from './stock/order-stock';
+import { releaseCouponUsage } from '../coupon/coupon-usage.ledger';
+import { PaidOrderApplier } from '../payments/services/paid-order-applier.service';
+import { assertPurchasable, purchaseBlock, RequestedLine } from '../inventory/product/purchasable';
+import { quoteDelivery } from '../../configs/delivery-zones';
+import { isHumanActor, SHIP_TARGET_STATUSES, shipmentPaymentBlock } from './utils/ship-guard.policy';
 
 @Injectable()
 export class OrdersService {
@@ -109,7 +126,10 @@ export class OrdersService {
         @Optional() private readonly inventoryEngineService?: InventoryEngineService,
         @Optional() private readonly verificationConsumptionService?: VerificationConsumptionService,
         @Optional() private readonly verificationOrchestratorService?: VerificationOrchestratorService,
-        @Optional() private readonly guestAccountClaimService?: GuestAccountClaimService
+        @Optional() private readonly guestAccountClaimService?: GuestAccountClaimService,
+        @Optional() private readonly paidOrderApplier?: PaidOrderApplier,
+        @Optional() private readonly unpaidCancellation?: UnpaidOrderCancellationService,
+        @Optional() private readonly adminPermissionService?: AdminPermissionService
     ) {}
 
     /**
@@ -119,8 +139,9 @@ export class OrdersService {
     async calculateOrderPreview(dto: {
         items?: Array<{ productId?: string; id?: string; product?: string; quantity: number; size?: string }>;
         products?: Array<{ productId?: string; id?: string; product?: string; quantity: number; size?: string }>;
-        shippingAddress?: { city?: string };
+        shippingAddress?: { city?: string; phone?: string };
         city?: string;
+        phone?: string;
         couponCode?: string;
         userId?: string;
     }): Promise<ApiResponse<any>> {
@@ -134,7 +155,9 @@ export class OrdersService {
                     discountAmount: 0,
                     couponCode: null,
                     totalAmount: 0,
-                    items: []
+                    items: [],
+                    canCheckout: false,
+                    unavailableItems: []
                 });
             }
 
@@ -155,17 +178,26 @@ export class OrdersService {
                 megaDiscountRecord = await this.dataSource.getRepository(MegaDiscount).findOne({
                     where: { id: SINGLETON_MEGA_DISCOUNT_ID }
                 });
-            } catch {
+            } catch (err) {
+                this.logger.warn(`Mega discount lookup failed, previewing without it: ${err instanceof Error ? err.message : String(err)}`);
                 megaDiscountRecord = null;
             }
 
             let subtotal = 0;
             const calculatedItems: any[] = [];
+            const unavailableItems: Array<{ productId: string; size?: string; code: string; message: string }> = [];
 
             for (const itemDto of rawItems) {
                 const productId = itemDto.productId || itemDto.id || itemDto.product;
                 const qty = Math.max(1, Number(itemDto.quantity) || 1);
-                const product = productId ? productMap.get(productId) : null;
+                const lineSize = String((itemDto as any).size || (itemDto as any).selectedSize || '').trim();
+                // Same rule order create enforces. A product that is no longer on sale is not priced,
+                // so the preview total never includes something the order step would refuse.
+                const block = purchaseBlock(productId ? productMap.get(productId) : null, [{ size: lineSize }]);
+                if (block) {
+                    unavailableItems.push({ productId: String(productId || ''), size: lineSize || undefined, code: block.code, message: block.message });
+                }
+                const product = block?.code === 'PRODUCT_UNAVAILABLE' ? null : productId ? productMap.get(productId) : null;
 
                 const basePrice = product ? Number(product.price) || 0 : 0;
                 const discountType = product?.discountType;
@@ -182,19 +214,22 @@ export class OrdersService {
 
                 calculatedItems.push({
                     productId: product?.id || productId,
-                    productName: product?.name || 'Product',
-                    productImage: product?.featuredImage || '',
+                    productName: (productId && productMap.get(productId)?.name) || 'Product',
+                    productImage: (productId && productMap.get(productId)?.featuredImage) || '',
                     basePrice,
                     unitPrice,
                     quantity: qty,
                     itemSubtotal: Math.round((itemSubtotal + Number.EPSILON) * 100) / 100,
-                    size: (itemDto as any).size || (itemDto as any).selectedSize || undefined
+                    size: (itemDto as any).size || (itemDto as any).selectedSize || undefined,
+                    purchasable: !block,
+                    unavailableCode: block?.code ?? null,
+                    unavailableReason: block?.message ?? null
                 });
             }
 
-            const cityStr = (dto.shippingAddress?.city || dto.city || '').trim().toLowerCase();
-            const isDhaka = cityStr.includes('dhaka');
-            const deliveryCharge = calculatedItems.length > 0 ? (isDhaka ? 60 : 120) : 0;
+            // Zone from the exact district, never from searching the address text.
+            const delivery = quoteDelivery(dto.shippingAddress?.city || dto.city);
+            const deliveryCharge = calculatedItems.length > 0 ? delivery.charge : 0;
 
             let discountAmount = 0;
             let validatedCouponCode: string | null = null;
@@ -204,14 +239,16 @@ export class OrdersService {
                     const validateRes = await this.couponService.calculateCouponPreview({
                         code: dto.couponCode.trim().toUpperCase(),
                         items: rawItems.map(i => ({ productId: String(i.productId || i.id || i.product || ''), quantity: Number(i.quantity) || 1 })),
-                        deliveryZone: isDhaka ? 'dhaka' : 'outside_dhaka'
+                        deliveryZone: delivery.zone,
+                        phone: dto.shippingAddress?.phone || dto.phone
                     }, dto.userId);
                     const data = validateRes?.data || validateRes;
                     if (data?.valid || data?.discountAmount !== undefined) {
                         discountAmount = Number(data.discountAmount) || 0;
                         validatedCouponCode = data.couponCode || dto.couponCode;
                     }
-                } catch {
+                } catch (err) {
+                    this.logger.warn(`Coupon preview failed for "${dto.couponCode}": ${err instanceof Error ? err.message : String(err)}`);
                     discountAmount = 0;
                 }
             }
@@ -222,11 +259,16 @@ export class OrdersService {
             const result = {
                 subtotal: subtotalRounded,
                 deliveryCharge,
-                deliveryZone: isDhaka ? 'inside_dhaka' : 'outside_dhaka',
+                deliveryZone: delivery.zone,
+                district: delivery.district,
                 discountAmount,
                 couponCode: validatedCouponCode,
                 totalAmount,
-                items: calculatedItems
+                items: calculatedItems,
+                // False while any line cannot be bought; the storefront should ask the customer to
+                // remove or fix those lines before placing the order.
+                canCheckout: unavailableItems.length === 0,
+                unavailableItems
             };
 
             return ResponseUtils.successResponseHandler(200, 'Order preview calculated successfully.', 'data', result);
@@ -242,7 +284,7 @@ export class OrdersService {
      * Builds deterministic SHA-256 fingerprint of customer checkout intent
      * (items, variants/sizes, quantities, coupon, and delivery destination).
      */
-    private buildCustomerIntentFingerprint(dto: CreateOrdersDto, userId: string): string {
+    private buildCustomerIntentFingerprint(dto: CreateOrdersDto, userId: string | null): string {
         const sortedItems = [...(dto.items || [])]
             .map((it) => ({
                 productId: String(it.productId || (it as any).id || ''),
@@ -296,8 +338,9 @@ export class OrdersService {
                     select: ['id']
                 });
                 if (user?.id) return user.id;
-            } catch {
-                // Non-fatal
+            } catch (err) {
+                // Non-fatal: the order is still linked by email/phone later
+                this.logger.debug?.(`User lookup failed: ${err instanceof Error ? err.message : String(err)}`);
             }
         }
 
@@ -312,15 +355,27 @@ export class OrdersService {
                     });
                     if (user?.id) return user.id;
                 }
-            } catch {
-                // Non-fatal
+            } catch (err) {
+                // Non-fatal: the order is still linked by email/phone later
+                this.logger.debug?.(`User lookup failed: ${err instanceof Error ? err.message : String(err)}`);
             }
         }
 
         return null;
     }
 
-    async create(dto: CreateOrdersDto, userId: string): Promise<ApiResponse<OrdersInterface>> {
+    /**
+     * @param options.placedByAdminId set when an admin places the order on the customer's behalf
+     *        (e.g. converting an abandoned checkout after a phone call). The admin vouches for the
+     *        phone number, so checkout OTP is not required; the admin id is logged for audit.
+     * @param options.clientIp the customer's IP (from `getClientIp`), checked against IP blacklist
+     *        entries. Not used for admin-placed orders, where the request IP is the admin's.
+     */
+    async create(
+        dto: CreateOrdersDto,
+        userId: string | null,
+        options: { placedByAdminId?: string; clientIp?: string | null } = {}
+    ): Promise<ApiResponse<OrdersInterface>> {
         try {
             const customerUserId = await this.resolveCustomerUserId({ userId, ...dto });
             // Pre-validate phone number and check verification policy
@@ -337,7 +392,10 @@ export class OrdersService {
             const requireOtpEnv = this.configService?.get<string>('REQUIRE_CHECKOUT_OTP') ?? process.env.REQUIRE_CHECKOUT_OTP;
             // Default to true so checkout requires verified phone even if no OTP env var is configured
             const requireOtpConfig = requireOtpEnv !== undefined ? requireOtpEnv.toLowerCase() === 'true' : true;
-            const isOtpMandatory = requireOtpConfig;
+            const isOtpMandatory = requireOtpConfig && !options.placedByAdminId;
+            if (options.placedByAdminId) {
+                this.logger.log(`[Order Create] Order placed by admin ${options.placedByAdminId} on behalf of the customer (checkout OTP waived).`);
+            }
 
             if (isOtpMandatory && !canonicalCustomerPhone) {
                 throw new HttpException('A valid Bangladeshi mobile phone number is required to place an order.', HttpStatus.BAD_REQUEST);
@@ -346,25 +404,8 @@ export class OrdersService {
             // 1. Idempotency Check with Customer Intent Fingerprint Verification
             const intentFingerprint = this.buildCustomerIntentFingerprint(dto, userId);
 
-            if (dto.idempotencyKey) {
-                const existingOrder = await this.repository.findOneByQuery({
-                    idempotencyKey: dto.idempotencyKey
-                });
-                if (existingOrder) {
-                    if (existingOrder.customerIntentFingerprint && existingOrder.customerIntentFingerprint !== intentFingerprint) {
-                        throw new HttpException(
-                            'Idempotency Conflict: A previous order exists with this idempotency key but with different cart items or details.',
-                            HttpStatus.CONFLICT
-                        );
-                    }
-                    return ResponseUtils.successResponseHandler(
-                        201,
-                        'Order already exists for this idempotency key.',
-                        'data',
-                        existingOrder
-                    );
-                }
-            }
+            const replayed = await this.replayIdempotentOrder(dto, userId, intentFingerprint);
+            if (replayed) return replayed;
 
             // 2. Payment method. Orders are always created unpaid; card payments start afterwards
             // via POST /payments/stripe/init (or SSLCommerz init), where the server sets the amount.
@@ -393,7 +434,7 @@ export class OrdersService {
             }
 
             // Aggregate requirements by Product ID and Size (eliminates lost updates and variant drifts)
-            const aggregatedMap = new Map<string, { totalQty: number; sizeMap: Map<string, number> }>();
+            const aggregatedMap = new Map<string, { totalQty: number; sizeMap: Map<string, number>; lines: RequestedLine[] }>();
             for (const itemDto of rawItems) {
                 const pid = String(itemDto.productId || itemDto.id || itemDto.product || '').trim();
                 if (!pid) {
@@ -406,10 +447,11 @@ export class OrdersService {
                 const selectedSize = String((itemDto as any).size || (itemDto as any).selectedSize || (itemDto as any).sizeName || (itemDto as any).colorSize || '').trim();
 
                 if (!aggregatedMap.has(pid)) {
-                    aggregatedMap.set(pid, { totalQty: 0, sizeMap: new Map() });
+                    aggregatedMap.set(pid, { totalQty: 0, sizeMap: new Map(), lines: [] });
                 }
                 const entry = aggregatedMap.get(pid)!;
                 entry.totalQty += qty;
+                entry.lines.push({ size: selectedSize });
                 if (selectedSize) {
                     entry.sizeMap.set(selectedSize, (entry.sizeMap.get(selectedSize) || 0) + qty);
                 }
@@ -433,6 +475,13 @@ export class OrdersService {
                     isConnected = true;
                     await queryRunner.startTransaction();
 
+                    // Step 0: Refuse blacklisted customers (HARD_BLOCK on the phone, or on the IP for
+                    // storefront orders). Fails closed: a lookup error aborts the order.
+                    await this.assertNotHardBlocked(queryRunner, {
+                        phone: canonicalCustomerPhone || rawCustomerPhone,
+                        ip: options.placedByAdminId ? null : options.clientIp ?? null,
+                    });
+
                     // Step A: Sequential Clustered-PK Row Locks in Strict ASC Order
                     const lockedProductMap = new Map<string, Product>();
                     for (const pid of sortedProductIds) {
@@ -441,10 +490,9 @@ export class OrdersService {
                             lock: { mode: 'pessimistic_write' }
                         });
 
-                        if (!lockedProduct) {
-                            throw new HttpException(`Product with ID "${pid}" not found or inactive.`, HttpStatus.BAD_REQUEST);
-                        }
-                        lockedProductMap.set(pid, lockedProduct);
+                        // On sale (active + approved) and, for sized products, every line names a valid size.
+                        assertPurchasable(lockedProduct ?? { id: pid, isDeleted: true }, aggregatedMap.get(pid)!.lines);
+                        lockedProductMap.set(pid, lockedProduct!);
                     }
 
                     // Step B: Domain Consistency & Stock Sufficiency Validation
@@ -485,13 +533,11 @@ export class OrdersService {
 
                     // Step C: MegaDiscount & Pricing Resolution
                     let megaDiscountRecord: MegaDiscount | null = null;
-                    try {
-                        megaDiscountRecord = await queryRunner.manager.findOne(MegaDiscount, {
-                            where: { id: SINGLETON_MEGA_DISCOUNT_ID }
-                        });
-                    } catch {
-                        megaDiscountRecord = null;
-                    }
+                    // No fallback: pricing an order without a live discount would charge more than
+                    // the preview showed. A failed lookup aborts the order transaction instead.
+                    megaDiscountRecord = await queryRunner.manager.findOne(MegaDiscount, {
+                        where: { id: SINGLETON_MEGA_DISCOUNT_ID }
+                    });
 
                     const isMegaDiscountApplied = Boolean(megaDiscountRecord?.isActive && Number(megaDiscountRecord?.discountPercentage) > 0);
                     const megaDiscountPercentage = isMegaDiscountApplied ? Number(megaDiscountRecord?.discountPercentage) : null;
@@ -526,12 +572,21 @@ export class OrdersService {
                         });
                     }
 
-                    // Delivery Charge Rule
-                    let deliveryCharge = 120;
-                    const city = (dto.shippingAddress?.city || '').toLowerCase();
-                    if (city.includes('dhaka')) {
-                        deliveryCharge = 60;
+                    // Floor price: an order whose merchandise is free (100% product/mega discount, ৳0
+                    // price) is never accepted; a coupon is separately capped by capCouponDiscount.
+                    if (subtotal <= 0) {
+                        throw new HttpException(
+                            {
+                                statusCode: HttpStatus.BAD_REQUEST,
+                                code: 'ORDER_TOTAL_TOO_LOW',
+                                message: 'This order cannot be placed because its items have no payable price. Please contact support.',
+                            },
+                            HttpStatus.BAD_REQUEST
+                        );
                     }
+
+                    // Delivery charge from the exact shipping district (same rule as the preview).
+                    const deliveryCharge = quoteDelivery(dto.shippingAddress?.city).charge;
 
                     const uniqueOrderId = await this.uniqueCodeGeneratorService.getUniqueOrderId();
 
@@ -609,6 +664,8 @@ export class OrdersService {
                         email: dto.shippingAddress?.email || dto.email || dto.customerEmail || ''
                     };
 
+                    const isCodOrder = !finalPaymentMethod || ['COD', 'CASH_ON_DELIVERY'].includes(finalPaymentMethod.toUpperCase());
+                    const confirmationDeadline = orderConfirmationDeadline();
                     const orderEntity = queryRunner.manager.create(Orders, {
                         orderId: uniqueOrderId,
                         userId: customerUserId || userId || null,
@@ -646,9 +703,17 @@ export class OrdersService {
                                 size: p.selectedSize || ''
                             }))
                         },
-                        orderPaymentExpiresAt: (!finalPaymentMethod || finalPaymentMethod.toUpperCase() === 'COD' || finalPaymentMethod.toUpperCase() === 'CASH_ON_DELIVERY')
-                            ? null
-                            : new Date(Date.now() + 48 * 60 * 60 * 1000), // 48-hour payment window for online gateways
+                        // Online: the payment window. COD: no payment window, confirmation below applies.
+                        orderPaymentExpiresAt: isCodOrder ? null : confirmationDeadline,
+                        // Every order holds stock for 48h until confirmed (customer for COD, payment for
+                        // online). An order an admin places after a phone call is confirmed by that call.
+                        ...(options.placedByAdminId
+                            ? {
+                                  confirmationStatus: OrderConfirmationStatus.CONFIRMED,
+                                  confirmedAt: new Date(),
+                                  confirmedBy: OrderConfirmationSource.ADMIN
+                              }
+                            : { confirmationStatus: OrderConfirmationStatus.PENDING, confirmationDeadline }),
                         statusHistory: initialStatusHistory
                     } as any);
 
@@ -945,9 +1010,116 @@ export class OrdersService {
             if (errno === 1213 || code === 'ER_LOCK_DEADLOCK' || errno === 1205 || code === 'ER_LOCK_WAIT_TIMEOUT') {
                 throw new HttpException('High concurrency detected on stock reservation. Please try placing your order again in a few moments.', HttpStatus.CONFLICT);
             }
-            const errorMessage = error instanceof Error ? error.message : 'Internal Server Error';
-            throw new HttpException(errorMessage, HttpStatus.INTERNAL_SERVER_ERROR);
+            // Two concurrent submits with the same key: the loser hits the unique index after the
+            // winner committed, so it answers with the winner's order instead of a 500.
+            if ((errno === 1062 || code === 'ER_DUP_ENTRY') && dto.idempotencyKey) {
+                const replayed = await this.replayIdempotentOrder(
+                    dto,
+                    userId,
+                    this.buildCustomerIntentFingerprint(dto, userId)
+                );
+                if (replayed) return replayed;
+            }
+            // HttpExceptions keep their status; anything else is logged and masked by the global filter
+            throw error;
         }
+    }
+
+    /** Refuses to ship a flagged/blacklisted customer's order. Fails closed when risk data cannot be read. */
+    private async assertNoRiskHold(order: Orders): Promise<void> {
+        if (!this.blacklistService) return;
+        let shipping: any = order.shippingAddress;
+        if (typeof shipping === 'string') {
+            try { shipping = JSON.parse(shipping); } catch { shipping = {}; }
+        }
+        let risk: Awaited<ReturnType<BlacklistService['evaluateRiskForCustomer']>>;
+        try {
+            risk = await this.blacklistService.evaluateRiskForCustomer(
+                { phone: shipping?.phone || '', email: shipping?.email || order.user?.email || '', ipAddress: '' },
+                { failClosed: true }
+            );
+        } catch {
+            throw new HttpException('Customer risk check is unavailable right now. Try again shortly.', HttpStatus.SERVICE_UNAVAILABLE);
+        }
+        if (risk.fulfillmentHold) {
+            throw new HttpException(
+                `Order ${order.orderId} is on risk hold (${risk.policyDecision}: ${risk.reason ?? 'flagged customer'}). Review the customer in the blacklist before shipping.`,
+                HttpStatus.CONFLICT
+            );
+        }
+    }
+
+    /**
+     * Rejects the order when the phone or IP has an active HARD_BLOCK blacklist entry.
+     *
+     * Runs inside the order transaction. A lookup failure propagates (fail closed), so a database
+     * hiccup can never let a blocked customer through. The response does not say the customer is
+     * blacklisted; the matched entry is logged for staff instead.
+     */
+    private async assertNotHardBlocked(
+        queryRunner: QueryRunner,
+        subject: { phone?: string | null; ip?: string | null }
+    ): Promise<void> {
+        if (!this.blacklistService) {
+            this.logger.warn('[Order Create] BlacklistService unavailable; blacklist check skipped.');
+            return;
+        }
+        const hit = await this.blacklistService.findActiveHardBlock(queryRunner.manager, subject);
+        if (!hit) return;
+        this.logger.warn(
+            `[Order Create] Refused: HARD_BLOCK blacklist entry ${hit.id} (${hit.subjectType}) matched this checkout.`
+        );
+        throw new HttpException(
+            {
+                statusCode: HttpStatus.FORBIDDEN,
+                code: 'ORDER_BLOCKED',
+                message: 'We could not place this order. Please contact customer support.',
+            },
+            HttpStatus.FORBIDDEN
+        );
+    }
+
+    /**
+     * Returns the order already created for this idempotency key, or null when there is none.
+     *
+     * A replay must carry the same checkout intent (fingerprint). The key is a client-generated
+     * random UUID, so knowing it plus the identical cart and address identifies the same checkout,
+     * and the guest access token is re-issued so a guest whose first response was lost can still
+     * pay for and view the order. Legacy orders without a fingerprint are only replayed to their
+     * signed-in owner.
+     */
+    private async replayIdempotentOrder(
+        dto: CreateOrdersDto,
+        userId: string | null,
+        intentFingerprint: string
+    ): Promise<ApiResponse<OrdersInterface> | null> {
+        if (!dto.idempotencyKey) return null;
+
+        const existingOrder = await this.repository.findOneByQuery({ idempotencyKey: dto.idempotencyKey });
+        if (!existingOrder) return null;
+
+        const storedFingerprint = existingOrder.customerIntentFingerprint;
+        const isSameIntent = storedFingerprint
+            ? storedFingerprint === intentFingerprint
+            : Boolean(userId) && existingOrder.userId === userId;
+
+        if (!isSameIntent) {
+            throw new HttpException(
+                'Idempotency Conflict: A previous order exists with this idempotency key but with different cart items or details.',
+                HttpStatus.CONFLICT
+            );
+        }
+
+        const responseData = storedFingerprint
+            ? { ...existingOrder, guestAccessToken: GuestTokenUtil.generate(existingOrder.orderId, 7) }
+            : existingOrder;
+
+        return ResponseUtils.successResponseHandler(
+            201,
+            'Order already exists for this idempotency key.',
+            'data',
+            responseData
+        );
     }
 
     async updateOrderStatus(
@@ -999,82 +1171,53 @@ export class OrdersService {
                 );
             }
 
+            // 2b. Shipping guards for a manual move to SHIPPED: the same payment and risk checks as
+            // courier booking, so the status dropdown cannot ship an unpaid, under-review or
+            // blacklisted order. The courier sync (system actor) already checked before booking.
+            if (SHIP_TARGET_STATUSES.has(targetStatus) && isHumanActor(adminUser)) {
+                const paymentBlock = shipmentPaymentBlock(order);
+                if (paymentBlock) throw new HttpException(paymentBlock, HttpStatus.BAD_REQUEST);
+                await this.assertNoRiskHold(order);
+            }
+
             // 3. Stock State Transition (Pessimistic Write Lock in ASC Clustered-PK Order)
             const wasDeducted = DEDUCTED_STATUS_GROUP.has(currentStatus);
             const willBeRestocked = RESTOCKED_STATUS_GROUP.has(targetStatus);
 
             if (wasDeducted && willBeRestocked) {
-                const summaries = order.orderSummaries || [];
-                const restockMap = new Map<string, { totalQty: number; sizeMap: Map<string, number> }>();
-
-                for (const item of summaries) {
-                    if (!item.productId) continue;
-                    const pid = String(item.productId);
-                    const qty = Math.max(1, Number(item.quantity) || 1);
-                    const size = (item.size || (item as any).selectedSize || '').trim();
-
-                    if (!restockMap.has(pid)) {
-                        restockMap.set(pid, { totalQty: 0, sizeMap: new Map() });
-                    }
-                    const entry = restockMap.get(pid)!;
-                    entry.totalQty += qty;
-                    if (size) {
-                        entry.sizeMap.set(size, (entry.sizeMap.get(size) || 0) + qty);
-                    }
-                }
-
-                const sortedProductIds = Array.from(restockMap.keys()).sort();
-                for (const pid of sortedProductIds) {
-                    const product = await queryRunner.manager.findOne(Product, {
-                        where: { id: pid },
-                        lock: { mode: 'pessimistic_write' }
+                const stockChanges = await releaseOrderStock(queryRunner.manager, order.orderSummaries || []);
+                if (this.inventoryEngineService) {
+                    const movements = toReleaseMovements(stockChanges, {
+                        orderId: order.orderId,
+                        reason: dto.rejectionReason || targetStatus,
+                        note: `Order ${order.orderId} transition to ${targetStatus} restock`,
                     });
-
-                    if (product) {
-                        const req = restockMap.get(pid)!;
-                        const currentQty = Number(product.quantity) || 0;
-                        let updatedSizeStock = product.sizeStock;
-
-                        if (updatedSizeStock && typeof updatedSizeStock === 'object') {
-                            updatedSizeStock = { ...updatedSizeStock };
-                            for (const [sizeName, qtyToReturn] of req.sizeMap.entries()) {
-                                const curSizeQty = Number(updatedSizeStock[sizeName]) || 0;
-                                updatedSizeStock[sizeName] = curSizeQty + qtyToReturn;
-                            }
-                        }
-
-                        await queryRunner.manager.update(Product, product.id, {
-                            quantity: currentQty + req.totalQty,
-                            sizeStock: updatedSizeStock
-                        });
-
-                        if (this.inventoryEngineService) {
-                            for (const [sizeName, qtyToReturn] of req.sizeMap.entries()) {
-                                const curVariantQty = (product.sizeStock && typeof product.sizeStock === 'object')
-                                    ? (Number(product.sizeStock[sizeName]) || 0)
-                                    : currentQty;
-
-                                await this.inventoryEngineService.recordMovement({
-                                    productId: product.id,
-                                    sku: product.sku || null,
-                                    size: sizeName || null,
-                                    movementType: StockMovementType.SALE_CANCEL_RELEASE,
-                                    quantityChange: qtyToReturn,
-                                    onHandBefore: curVariantQty,
-                                    onHandAfter: curVariantQty + qtyToReturn,
-                                    referenceType: StockReferenceType.ORDER,
-                                    referenceId: order.orderId,
-                                    reason: dto.rejectionReason || targetStatus,
-                                    note: `Order ${order.orderId} transition to ${targetStatus} restock`
-                                }, queryRunner.manager);
-                            }
-                        }
+                    for (const movement of movements) {
+                        await this.inventoryEngineService.recordMovement(movement, queryRunner.manager);
                     }
                 }
+                await releaseCouponUsage(queryRunner.manager, order.orderId);
+            }
+
+            // Cancelling or rejecting an order that was paid online must give the money back
+            if (willBeRestocked && order.paymentStatus === PaymentStatus.PAID && this.paidOrderApplier) {
+                await this.paidOrderApplier.queueRefundsForClosedOrder(queryRunner, order, `ORDER_${String(targetStatus).toUpperCase()}_AFTER_PAYMENT`);
             }
 
             // 4. Update Order Fields
             order.status = targetStatus;
+
+            // An admin moving a pending order forward has confirmed it with the customer (the
+            // phone-confirmation fallback), so it must never be expired afterwards.
+            if (
+                currentStatus === OrderStatus.PENDING &&
+                ORDER_FORWARD_STATUSES.has(targetStatus) &&
+                order.confirmationStatus === OrderConfirmationStatus.PENDING
+            ) {
+                order.confirmationStatus = OrderConfirmationStatus.CONFIRMED;
+                order.confirmedAt = new Date();
+                order.confirmedBy = OrderConfirmationSource.ADMIN;
+            }
 
             if (targetStatus === OrderStatus.REJECTED || (targetStatus as string) === 'Rejected') {
                 if (dto.rejectionReason) order.rejectionReason = dto.rejectionReason;
@@ -1236,8 +1379,8 @@ export class OrdersService {
                 }
             }
             if (error instanceof HttpException) throw error;
-            const errorMessage = error instanceof Error ? error.message : 'Internal Server Error';
-            throw new HttpException(errorMessage, HttpStatus.INTERNAL_SERVER_ERROR);
+            // HttpExceptions keep their status; anything else is logged and masked by the global filter
+            throw error;
         } finally {
             if (queryRunner.isReleased !== true) {
                 try {
@@ -1384,8 +1527,8 @@ export class OrdersService {
             return ResponseUtils.successResponseHandler(200, 'Courier information updated successfully.', 'data', updatedOrder);
         } catch (error: unknown) {
             if (error instanceof HttpException) throw error;
-            const errorMessage = error instanceof Error ? error.message : 'Internal Server Error';
-            throw new HttpException(errorMessage, HttpStatus.INTERNAL_SERVER_ERROR);
+            // HttpExceptions keep their status; anything else is logged and masked by the global filter
+            throw error;
         }
     }
 
@@ -1402,6 +1545,9 @@ export class OrdersService {
                 .leftJoinAndSelect('order.user', 'user')
                 .leftJoinAndSelect('order.payments', 'payments')
                 .where('order.isDeleted = false');
+
+            if (dto.archived === 'only') qb.andWhere('order.archivedAt IS NOT NULL');
+            else if (dto.archived !== 'include') qb.andWhere('order.archivedAt IS NULL');
 
             if (dto.userId) {
                 qb.andWhere('order.userId = :userId', { userId: dto.userId });
@@ -1460,13 +1606,25 @@ export class OrdersService {
             const [orders, total] = await qb.getManyAndCount();
             const pageCount = Math.ceil(total / limit);
 
-            let activeBlacklists: BlacklistEntity[] = [];
-            if (this.blacklistService) {
+            // Risk flags from one indexed lookup on this page's own phones/emails, never the whole
+            // blacklist table. A lookup failure only hides the badges; it never fails the list.
+            const subjectOf = (order: Orders) => {
+                let parsedShipping: any = order.shippingAddress;
+                if (typeof parsedShipping === 'string') {
+                    try { parsedShipping = JSON.parse(parsedShipping); } catch { parsedShipping = null; }
+                }
+                return {
+                    key: order.id,
+                    phone: parsedShipping?.phone || order.user?.phone || null,
+                    email: (order.user?.email || parsedShipping?.email || '').trim().toLowerCase() || null,
+                };
+            };
+            let riskFlags = new Map<string, { isBlacklisted: boolean; isSuspicious: boolean }>();
+            if (this.blacklistService && orders?.length) {
                 try {
-                    activeBlacklists = await this.blacklistService.listBlacklists({ status: BlacklistStatusEnum.ACTIVE });
+                    riskFlags = await this.blacklistService.riskFlagsForSubjects(orders.map(subjectOf));
                 } catch (riskErr) {
-                    this.logger.warn(`Failed to retrieve active blacklists: ${riskErr instanceof Error ? riskErr.message : riskErr}`);
-                    activeBlacklists = [];
+                    this.logger.warn(`Failed to load order risk flags: ${riskErr instanceof Error ? riskErr.message : riskErr}`);
                 }
             }
 
@@ -1478,34 +1636,7 @@ export class OrdersService {
                     0
                 );
 
-                let parsedShipping = order.shippingAddress;
-                if (typeof parsedShipping === 'string') {
-                    try { parsedShipping = JSON.parse(parsedShipping); } catch {}
-                }
-                const phone = (parsedShipping?.phone || order.user?.phone || '').replace(/\D/g, '');
-                const email = (order.user?.email || parsedShipping?.email || '').trim().toLowerCase();
-                const ip = ((order as any).ipAddress || '').trim();
-
-                let isBlacklisted = false;
-                let isSuspicious = false;
-
-                for (const b of activeBlacklists) {
-                    if (b.subjectType === BlacklistSubjectTypeEnum.PHONE && phone && b.displayValue) {
-                        const bPhone = b.displayValue.replace(/\D/g, '');
-                        if (bPhone && (phone.endsWith(bPhone) || bPhone.endsWith(phone))) {
-                            if (b.severity === BlacklistSeverityEnum.HARD_BLOCK) isBlacklisted = true;
-                            else isSuspicious = true;
-                        }
-                    }
-                    if (b.customerEmail && email && b.customerEmail.toLowerCase() === email) {
-                        if (b.severity === BlacklistSeverityEnum.HARD_BLOCK) isBlacklisted = true;
-                        else isSuspicious = true;
-                    }
-                    if (b.subjectType === BlacklistSubjectTypeEnum.EXACT_IP && ip && b.ipAddress === ip) {
-                        if (b.severity === BlacklistSeverityEnum.HARD_BLOCK) isBlacklisted = true;
-                        else isSuspicious = true;
-                    }
-                }
+                const { isBlacklisted, isSuspicious } = riskFlags.get(order.id) ?? { isBlacklisted: false, isSuspicious: false };
 
                 return {
                     ...order,
@@ -1529,8 +1660,8 @@ export class OrdersService {
             return ResponseUtils.successResponseHandler(200, 'Data retrieved successfully.', 'data', payload);
         } catch (error: unknown) {
             if (error instanceof HttpException) throw error;
-            const errorMessage = error instanceof Error ? error.message : 'Internal Server Error';
-            throw new HttpException(errorMessage, HttpStatus.INTERNAL_SERVER_ERROR);
+            // HttpExceptions keep their status; anything else is logged and masked by the global filter
+            throw error;
         }
     }
 
@@ -1642,8 +1773,8 @@ export class OrdersService {
             return ResponseUtils.successResponseHandler(200, 'Data retrieved successfully.', 'data', payload);
         } catch (error: unknown) {
             if (error instanceof HttpException) throw error;
-            const errorMessage = error instanceof Error ? error.message : 'Internal Server Error';
-            throw new HttpException(errorMessage, HttpStatus.INTERNAL_SERVER_ERROR);
+            // HttpExceptions keep their status; anything else is logged and masked by the global filter
+            throw error;
         }
     }
 
@@ -1820,8 +1951,8 @@ export class OrdersService {
             return ResponseUtils.successResponseHandler(200, 'Data retrieved successfully.', 'data', enrichedData);
         } catch (error: unknown) {
             if (error instanceof HttpException) throw error;
-            const errorMessage = error instanceof Error ? error.message : 'Internal Server Error';
-            throw new HttpException(errorMessage, HttpStatus.INTERNAL_SERVER_ERROR);
+            // HttpExceptions keep their status; anything else is logged and masked by the global filter
+            throw error;
         }
     }
 
@@ -1840,24 +1971,292 @@ export class OrdersService {
             return ResponseUtils.successResponseHandler(200, 'Data updated successfully.', 'data', response);
         } catch (error: unknown) {
             if (error instanceof HttpException) throw error;
-            const errorMessage = error instanceof Error ? error.message : 'Internal Server Error';
-            throw new HttpException(errorMessage, HttpStatus.INTERNAL_SERVER_ERROR);
+            // HttpExceptions keep their status; anything else is logged and masked by the global filter
+            throw error;
         }
     }
 
-    async remove(id: string): Promise<ApiResponse<boolean>> {
-        try {
-            const output = await this.repository.findOne(id);
-            if (!output) {
-                throw new HttpException('Data not found!', HttpStatus.NOT_FOUND);
+    /**
+     * Cancels an order. One entry point for admins and customers; it picks the safe path:
+     *
+     * - Unpaid order: the shared unpaid-order cancellation, which first asks the gateways
+     *   whether the customer was charged, then returns stock and coupon usage atomically.
+     *   Customers may do this only while the order is Pending; admins also from Order Placed
+     *   and Processing.
+     * - Paid order (admins only): the status transition to Cancelled, which returns stock and
+     *   queues the refund.
+     *
+     * Idempotent: cancelling a cancelled order returns it unchanged. Access is the same as
+     * viewing the order (admin, owner, or guest with the order's signed token); a stranger gets
+     * 404 so order numbers cannot be probed.
+     */
+    async cancelOrder(
+        idOrNumber: string,
+        requester: { id?: string; role?: string; name?: string; email?: string } | null | undefined,
+        guestToken: string | null | undefined,
+        reason?: string
+    ): Promise<ApiResponse<{ id: string; orderId: string; status: OrderStatus; paymentStatus: PaymentStatus }>> {
+        if (!this.unpaidCancellation) {
+            throw new HttpException('Order cancellation is not available.', HttpStatus.SERVICE_UNAVAILABLE);
+        }
+        const cleanId = (idOrNumber || '').replace(/^#/, '').trim();
+        const order = await this.repository.getRepository().findOne({
+            where: [
+                { id: cleanId, isDeleted: false },
+                { orderId: cleanId, isDeleted: false }
+            ],
+            relations: ['payments']
+        });
+        const access = order ? resolveOrderAccess(order, requester as any, guestToken) : null;
+        if (!order || !access) throw new HttpException('Order not found.', HttpStatus.NOT_FOUND);
+
+        const isAdmin = access === 'admin';
+        if (isAdmin && requester?.id && this.adminPermissionService) {
+            // This route is public (guests cancel with their token), so the permission guard
+            // does not run for it; admins are checked here instead.
+            await this.adminPermissionService.assertPermission(requester.id, 'orders:update');
+        }
+
+        const view = (o: Orders) => ({ id: o.id, orderId: o.orderId, status: o.status, paymentStatus: o.paymentStatus });
+        if (order.status === OrderStatus.CANCELLED) {
+            return ResponseUtils.successResponseHandler(200, 'Order is already cancelled.', 'data', view(order));
+        }
+
+        const cleanReason = (reason || '').trim();
+        const actorLabel = isAdmin ? 'admin' : 'customer';
+        const note = cleanReason ? `Cancelled by ${actorLabel}: ${cleanReason}` : `Cancelled by ${actorLabel}.`;
+        const payments = order.payments || [];
+        const allowedStatuses = isAdmin
+            ? [OrderStatus.PENDING, OrderStatus.ORDER_PLACED, OrderStatus.PROCESSING]
+            : [OrderStatus.PENDING];
+
+        const unpaidBlocker = this.unpaidCancellation.unpaidCancellationBlocker(order, payments, allowedStatuses);
+        if (unpaidBlocker) {
+            if (isAdmin && order.paymentStatus === PaymentStatus.PAID) {
+                // Paid: the regular transition returns stock and queues the refund
+                const res = await this.updateOrderStatus(order.id, { newStatus: OrderStatus.CANCELLED, note } as UpdateOrderStatusDto, requester);
+                return ResponseUtils.successResponseHandler(200, 'Order cancelled. The refund has been queued.', 'data', view(res.data as Orders));
             }
-            const response = await this.repository.softDelete(id);
-            const result = response !== null;
-            return ResponseUtils.deleteResponseHandler(200, 'Data deleted successfully.', result);
-        } catch (error: unknown) {
-            if (error instanceof HttpException) throw error;
-            const errorMessage = error instanceof Error ? error.message : 'Internal Server Error';
-            throw new HttpException(errorMessage, HttpStatus.INTERNAL_SERVER_ERROR);
+            throw new HttpException(
+                isAdmin
+                    ? unpaidBlocker
+                    : 'This order can no longer be cancelled online. Please contact support.',
+                HttpStatus.CONFLICT
+            );
+        }
+
+        const result = await this.unpaidCancellation.cancel(order, {
+            actor: isAdmin ? 'admin' : 'customer',
+            actorId: requester?.id || null,
+            allowedStatuses,
+            paymentAttemptStatus: PaymentAttemptStatus.CANCELLED,
+            ledgerReason: isAdmin ? 'ADMIN_CANCELLED' : 'CUSTOMER_CANCELLED',
+            note
+        });
+
+        if (result.outcome === 'recovered_payment') {
+            throw new HttpException(
+                'A payment for this order was just confirmed, so it was not cancelled. ' +
+                    (isAdmin ? 'Cancel it again to cancel and refund it.' : 'Please contact support to cancel a paid order.'),
+                HttpStatus.CONFLICT
+            );
+        }
+        if (result.outcome === 'postponed') {
+            throw new HttpException(
+                'We are still confirming a payment for this order with the payment gateway. Please try again in a few minutes.',
+                HttpStatus.CONFLICT
+            );
+        }
+        if (result.outcome === 'skipped') {
+            throw new HttpException(isAdmin ? result.reason : 'This order can no longer be cancelled online. Please contact support.', HttpStatus.CONFLICT);
+        }
+
+        const cancelled = result.order;
+        this.afterOrderLifecycleChange(cancelled, {
+            action: AuditAction.ORDER_CANCELLED,
+            actor: requester,
+            actorRole: actorLabel,
+            note,
+            changes: { status: { from: order.status, to: OrderStatus.CANCELLED } }
+        });
+        return ResponseUtils.successResponseHandler(200, 'Order cancelled.', 'data', view(cancelled));
+    }
+
+    /**
+     * Confirms a placed order within its 48-hour window, so it is not expired.
+     *
+     * - Customer (owner, or guest with the order's signed token, e.g. from the email link):
+     *   COD orders only; an online order is confirmed by paying it.
+     * - Admin (orders:update): after confirming with the customer by phone.
+     *
+     * Idempotent. Decided under the order's row lock, so it cannot interleave with the expiry
+     * worker: whichever commits first wins, and a confirmation after the deadline is refused.
+     */
+    async confirmOrder(
+        idOrNumber: string,
+        requester: { id?: string; role?: string; name?: string; email?: string } | null | undefined,
+        guestToken: string | null | undefined
+    ): Promise<ApiResponse<{ id: string; orderId: string; confirmationStatus: OrderConfirmationStatus | null; confirmedAt: Date | null }>> {
+        const cleanId = (idOrNumber || '').replace(/^#/, '').trim();
+        const found = await this.repository.getRepository().findOne({
+            where: [
+                { id: cleanId, isDeleted: false },
+                { orderId: cleanId, isDeleted: false }
+            ]
+        });
+        const access = found ? resolveOrderAccess(found, requester as any, guestToken) : null;
+        if (!found || !access) throw new HttpException('Order not found.', HttpStatus.NOT_FOUND);
+
+        const isAdmin = access === 'admin';
+        if (isAdmin && requester?.id && this.adminPermissionService) {
+            await this.adminPermissionService.assertPermission(requester.id, 'orders:update');
+        }
+        const isCod = !found.paymentMethod || ['COD', 'CASH_ON_DELIVERY'].includes(found.paymentMethod.toUpperCase());
+        const view = (o: Orders) => ({ id: o.id, orderId: o.orderId, confirmationStatus: o.confirmationStatus, confirmedAt: o.confirmedAt });
+
+        const confirmed = await this.dataSource.transaction(async (manager) => {
+            const order = await manager.findOne(Orders, { where: { id: found.id }, lock: { mode: 'pessimistic_write' } });
+            if (!order) throw new HttpException('Order not found.', HttpStatus.NOT_FOUND);
+
+            if (order.confirmationStatus === OrderConfirmationStatus.CONFIRMED) return { order, changed: false };
+            if (order.confirmationStatus === OrderConfirmationStatus.EXPIRED || order.status === OrderStatus.CANCELLED) {
+                throw new HttpException(
+                    'This order was not confirmed within 48 hours and has expired. Please place a new order.',
+                    HttpStatus.CONFLICT
+                );
+            }
+            if (order.status !== OrderStatus.PENDING || order.confirmationStatus !== OrderConfirmationStatus.PENDING) {
+                // Already in fulfilment (or from before confirmations): nothing to confirm
+                return { order, changed: false };
+            }
+            if (order.confirmationDeadline && order.confirmationDeadline.getTime() <= Date.now()) {
+                throw new HttpException(
+                    'The 48-hour confirmation window has passed. Please place a new order.',
+                    HttpStatus.CONFLICT
+                );
+            }
+            if (!isCod && order.paymentStatus !== PaymentStatus.PAID) {
+                throw new HttpException(
+                    'Online orders are confirmed by completing the payment. Please complete the payment.',
+                    HttpStatus.CONFLICT
+                );
+            }
+
+            const by = isAdmin ? OrderConfirmationSource.ADMIN : OrderConfirmationSource.CUSTOMER;
+            order.confirmationStatus = OrderConfirmationStatus.CONFIRMED;
+            order.confirmedAt = new Date();
+            order.confirmedBy = by;
+            order.statusHistory = [
+                ...(order.statusHistory || []),
+                {
+                    status: order.status,
+                    timestamp: order.confirmedAt.toISOString(),
+                    updatedBy: by,
+                    updatedByUserId: requester?.id || '',
+                    note: isAdmin ? 'Order confirmed with the customer by admin.' : 'Order confirmed by the customer.'
+                }
+            ];
+            return { order: await manager.save(order), changed: true };
+        });
+
+        if (!confirmed.changed) {
+            return ResponseUtils.successResponseHandler(200, 'Order is already confirmed.', 'data', view(confirmed.order));
+        }
+        this.afterOrderLifecycleChange(confirmed.order, {
+            action: AuditAction.ORDER_CONFIRMED,
+            actor: requester,
+            actorRole: isAdmin ? 'admin' : 'customer',
+            note: isAdmin ? 'Order confirmed with the customer by admin.' : 'Order confirmed by the customer.',
+            changes: { confirmationStatus: { from: OrderConfirmationStatus.PENDING, to: OrderConfirmationStatus.CONFIRMED } }
+        });
+        return ResponseUtils.successResponseHandler(200, 'Order confirmed. Thank you!', 'data', view(confirmed.order));
+    }
+
+    /**
+     * Hides a finished order from the default admin list. Orders are financial records and are
+     * never deleted; archiving changes no stock, coupon or payment state.
+     */
+    async archiveOrder(id: string, admin: any): Promise<ApiResponse<{ id: string; archivedAt: Date | null }>> {
+        return this.setArchived(id, admin, true);
+    }
+
+    async unarchiveOrder(id: string, admin: any): Promise<ApiResponse<{ id: string; archivedAt: Date | null }>> {
+        return this.setArchived(id, admin, false);
+    }
+
+    private async setArchived(id: string, admin: any, archive: boolean): Promise<ApiResponse<{ id: string; archivedAt: Date | null }>> {
+        const repo = this.repository.getRepository();
+        const order = await repo.findOne({ where: { id, isDeleted: false } });
+        if (!order) throw new HttpException('Order not found.', HttpStatus.NOT_FOUND);
+
+        if (archive) {
+            if (!ARCHIVABLE_ORDER_STATUSES.has(order.status)) {
+                throw new HttpException(
+                    `Only finished orders can be archived. This order is "${order.status}"; cancel or complete it first.`,
+                    HttpStatus.CONFLICT
+                );
+            }
+            if (order.paymentStatus === PaymentStatus.REVIEW_REQUIRED) {
+                throw new HttpException('Resolve the payment review before archiving this order.', HttpStatus.CONFLICT);
+            }
+        }
+        if (Boolean(order.archivedAt) === archive) {
+            return ResponseUtils.successResponseHandler(200, archive ? 'Order is already archived.' : 'Order is not archived.', 'data', { id: order.id, archivedAt: order.archivedAt });
+        }
+
+        const archivedAt = archive ? new Date() : null;
+        await repo.update(order.id, { archivedAt });
+        this.afterOrderLifecycleChange({ ...order, archivedAt } as Orders, {
+            action: archive ? AuditAction.ORDER_ARCHIVED : AuditAction.ORDER_UNARCHIVED,
+            actor: admin,
+            actorRole: 'admin',
+            note: archive ? 'Order archived.' : 'Order restored from archive.',
+            changes: { archivedAt: { from: order.archivedAt ?? null, to: archivedAt } },
+            notifyCustomer: false
+        });
+        return ResponseUtils.successResponseHandler(200, archive ? 'Order archived.' : 'Order restored from archive.', 'data', { id: order.id, archivedAt });
+    }
+
+    /** Socket fan-out and audit for lifecycle changes made outside updateOrderStatus. Never throws. */
+    private afterOrderLifecycleChange(
+        order: Orders,
+        opts: {
+            action: AuditAction;
+            actor: any;
+            actorRole: string;
+            note: string;
+            changes: Record<string, { from: unknown; to: unknown }>;
+            notifyCustomer?: boolean;
+        }
+    ): void {
+        try {
+            if (this.socketService) {
+                const payload = {
+                    orderId: order.id,
+                    rawOrderId: order.orderId,
+                    status: order.status,
+                    changedAt: new Date().toISOString(),
+                    note: opts.note
+                };
+                this.socketService.emitToRoom(SOCKET_ROOMS.ADMIN_ROOM, SocketEvent.ORDER_STATUS_UPDATED, payload);
+                if (opts.notifyCustomer !== false && order.userId) {
+                    this.socketService.emitToRoom(SOCKET_ROOMS.USER(order.userId), SocketEvent.ORDER_STATUS_UPDATED, payload);
+                }
+            }
+            this.auditLogService?.createAsyncLog({
+                actorId: opts.actor?.id || null,
+                actorName: opts.actor?.name || null,
+                actorEmail: opts.actor?.email || null,
+                actorRole: opts.actorRole,
+                action: opts.action,
+                module: AuditModule.ORDER,
+                targetId: order.id,
+                targetType: AuditTargetType.ORDER,
+                status: 'SUCCESS',
+                changes: { type: 'FIELD_DIFF', changedFields: opts.changes }
+            });
+        } catch (err: any) {
+            this.logger?.warn?.(`[Order ${order.orderId}] post-change notifications failed: ${err?.message}`);
         }
     }
 
@@ -1939,7 +2338,8 @@ export class OrdersService {
             megaDiscountRecord = await this.dataSource.getRepository(MegaDiscount).findOne({
                 where: { id: SINGLETON_MEGA_DISCOUNT_ID }
             });
-        } catch {
+        } catch (err) {
+            this.logger.warn(`Mega discount lookup failed, pricing without it: ${err instanceof Error ? err.message : String(err)}`);
             megaDiscountRecord = null;
         }
 

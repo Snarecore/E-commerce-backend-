@@ -40,6 +40,13 @@ export class OrderSummary extends AbstractEntity {
     @Column({ type: 'int', nullable: false })
     quantity: number;
 
+    /**
+     * Units of this line already received back and inspected (restocked or written off).
+     * A return can never exceed `quantity - returnedQuantity`, so a parcel is never restocked twice.
+     */
+    @Column({ type: 'int', default: 0 })
+    returnedQuantity: number;
+
     @Column({ type: 'decimal', precision: 10, scale: 2, default: 0 })
     unitCostPrice: number;
 
