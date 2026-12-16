@@ -97,4 +97,77 @@ export class OrderSummaryRepository extends AbstractRepository<OrderSummary> {
 			.orderBy('month', 'ASC')
 			.getRawMany();
 	}
+
+	/** Top-selling main categories across valid orders. */
+	async getDashboardTopCategories(limit = 5): Promise<Array<{ category: string; sales: number }>> {
+		const rows = await this.repository.query(
+			`
+			SELECT
+				COALESCE(mc.name, p.mainCategoryName, os.productName, 'General') AS category,
+				ROUND(SUM(os.price * os.quantity), 2) AS sales
+			FROM \`order-summary\` os
+			INNER JOIN orders o ON o.id = os.orderId
+			LEFT JOIN \`main-category\` mc ON mc.id = os.snapshotMainCategoryId
+			LEFT JOIN product p ON p.id = os.productId
+			WHERE (os.isDeleted = 0 OR os.isDeleted IS NULL)
+			  AND (o.isDeleted = 0 OR o.isDeleted IS NULL)
+			  AND o.status NOT IN ('Cancelled', 'Rejected', 'Failed')
+			GROUP BY category
+			ORDER BY sales DESC
+			LIMIT ?
+			`,
+			[limit],
+		);
+		return (rows || []).map((r: any) => ({
+			category: String(r.category || 'General'),
+			sales: Number(r.sales) || 0,
+		}));
+	}
+
+	/** Monthly commission totals for a given calendar year. */
+	async getMonthlyCommissionsByYear(year: number): Promise<Array<{ month: string; totalCommission: number }>> {
+		const rows = await this.repository.query(
+			`
+			SELECT
+				DATE_FORMAT(o.createdAt, '%Y-%m') AS month,
+				ROUND(SUM(os.commissionAmount), 2) AS totalCommission
+			FROM \`order-summary\` os
+			INNER JOIN orders o ON o.id = os.orderId
+			WHERE (os.isDeleted = 0 OR os.isDeleted IS NULL)
+			  AND (o.isDeleted = 0 OR o.isDeleted IS NULL)
+			  AND o.status NOT IN ('Cancelled', 'Rejected', 'Failed')
+			  AND YEAR(o.createdAt) = ?
+			GROUP BY DATE_FORMAT(o.createdAt, '%Y-%m')
+			ORDER BY month ASC
+			`,
+			[year],
+		);
+		return (rows || []).map((r: any) => ({
+			month: String(r.month),
+			totalCommission: Number(r.totalCommission) || 0,
+		}));
+	}
+
+	/** Best-selling products across valid orders. */
+	async getDashboardBestSellers(limit = 5): Promise<any[]> {
+		return await this.repository.query(
+			`
+			SELECT
+				os.productId AS id,
+				os.productName AS name,
+				COALESCE(os.productImage, '') AS image,
+				ROUND(AVG(os.price), 2) AS price,
+				SUM(os.quantity) AS sales
+			FROM \`order-summary\` os
+			INNER JOIN orders o ON o.id = os.orderId
+			WHERE (os.isDeleted = 0 OR os.isDeleted IS NULL)
+			  AND (o.isDeleted = 0 OR o.isDeleted IS NULL)
+			  AND o.status NOT IN ('Cancelled', 'Rejected', 'Failed')
+			GROUP BY os.productId, os.productName, os.productImage
+			ORDER BY sales DESC
+			LIMIT ?
+			`,
+			[limit],
+		);
+	}
 }
