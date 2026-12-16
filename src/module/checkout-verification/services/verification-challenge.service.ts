@@ -5,6 +5,7 @@ import * as crypto from 'crypto';
 import { CheckoutPhoneVerification, VerificationStatus, VerificationProviderType } from '../entities/checkout-phone-verification.entity';
 import { normalizeBDPhone } from '../../../utils/phone-normalizer.util';
 import { createPepperedOtpHash } from '../../../utils/crypto-hasher.util';
+import { getOtpPepper } from '../../../configs/secrets';
 import { ConfigService } from '@nestjs/config';
 
 @Injectable()
@@ -133,7 +134,7 @@ export class VerificationChallengeService {
 
         // 4. Generate 6-Digit OTP Code and cryptographic hash
         const otpCode = isMockActive ? '123456' : crypto.randomInt(100000, 999999).toString();
-        const pepper = this.configService.get<string>('JWT_SECRET') || process.env.JWT_SECRET || 'bazaarbound_otp_pepper_2026';
+        const pepper = getOtpPepper((key) => this.configService.get<string>(key));
         const otpCodeHash = createPepperedOtpHash(otpCode, pepper);
 
         // Challenge TTL: 10 Minutes for PENDING

@@ -178,7 +178,8 @@ export class OrdersService {
                 megaDiscountRecord = await this.dataSource.getRepository(MegaDiscount).findOne({
                     where: { id: SINGLETON_MEGA_DISCOUNT_ID }
                 });
-            } catch {
+            } catch (err) {
+                this.logger.warn(`Mega discount lookup failed, previewing without it: ${err instanceof Error ? err.message : String(err)}`);
                 megaDiscountRecord = null;
             }
 
@@ -246,7 +247,8 @@ export class OrdersService {
                         discountAmount = Number(data.discountAmount) || 0;
                         validatedCouponCode = data.couponCode || dto.couponCode;
                     }
-                } catch {
+                } catch (err) {
+                    this.logger.warn(`Coupon preview failed for "${dto.couponCode}": ${err instanceof Error ? err.message : String(err)}`);
                     discountAmount = 0;
                 }
             }
@@ -336,8 +338,9 @@ export class OrdersService {
                     select: ['id']
                 });
                 if (user?.id) return user.id;
-            } catch {
-                // Non-fatal
+            } catch (err) {
+                // Non-fatal: the order is still linked by email/phone later
+                this.logger.debug?.(`User lookup failed: ${err instanceof Error ? err.message : String(err)}`);
             }
         }
 
@@ -352,8 +355,9 @@ export class OrdersService {
                     });
                     if (user?.id) return user.id;
                 }
-            } catch {
-                // Non-fatal
+            } catch (err) {
+                // Non-fatal: the order is still linked by email/phone later
+                this.logger.debug?.(`User lookup failed: ${err instanceof Error ? err.message : String(err)}`);
             }
         }
 
@@ -529,13 +533,11 @@ export class OrdersService {
 
                     // Step C: MegaDiscount & Pricing Resolution
                     let megaDiscountRecord: MegaDiscount | null = null;
-                    try {
-                        megaDiscountRecord = await queryRunner.manager.findOne(MegaDiscount, {
-                            where: { id: SINGLETON_MEGA_DISCOUNT_ID }
-                        });
-                    } catch {
-                        megaDiscountRecord = null;
-                    }
+                    // No fallback: pricing an order without a live discount would charge more than
+                    // the preview showed. A failed lookup aborts the order transaction instead.
+                    megaDiscountRecord = await queryRunner.manager.findOne(MegaDiscount, {
+                        where: { id: SINGLETON_MEGA_DISCOUNT_ID }
+                    });
 
                     const isMegaDiscountApplied = Boolean(megaDiscountRecord?.isActive && Number(megaDiscountRecord?.discountPercentage) > 0);
                     const megaDiscountPercentage = isMegaDiscountApplied ? Number(megaDiscountRecord?.discountPercentage) : null;
@@ -2336,7 +2338,8 @@ export class OrdersService {
             megaDiscountRecord = await this.dataSource.getRepository(MegaDiscount).findOne({
                 where: { id: SINGLETON_MEGA_DISCOUNT_ID }
             });
-        } catch {
+        } catch (err) {
+            this.logger.warn(`Mega discount lookup failed, pricing without it: ${err instanceof Error ? err.message : String(err)}`);
             megaDiscountRecord = null;
         }
 

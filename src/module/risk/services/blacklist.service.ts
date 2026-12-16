@@ -3,6 +3,7 @@ import {
   ConflictException,
   NotFoundException,
   UnprocessableEntityException,
+  Logger,
 } from '@nestjs/common';
 import { DataSource, EntityManager, In, QueryRunner } from 'typeorm';
 import {
@@ -25,6 +26,8 @@ export interface OrderRiskFlags {
 
 @Injectable()
 export class BlacklistService {
+  private readonly logger = new Logger(BlacklistService.name);
+
   constructor(
     private readonly dataSource: DataSource,
     private readonly ipSecurity: IpSecurityService,
@@ -356,8 +359,9 @@ export class BlacklistService {
         order: { createdAt: 'DESC' },
       });
     } catch (error) {
-      console.warn('[BlacklistService] listBlacklists failed gracefully:', error instanceof Error ? error.message : error);
-      return [];
+      // An empty list would tell the admin "nothing is blocked"; surface the failure instead.
+      this.logger.error('[BlacklistService] listBlacklists failed', error instanceof Error ? error.stack : String(error));
+      throw error;
     }
   }
 

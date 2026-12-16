@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Body, Param, Delete, UseGuards, Req, Query, Patch } from '@nestjs/common';
+import { Controller, Get, Post, Body, Param, Delete, UseGuards, Req, Query, Patch, ParseUUIDPipe } from '@nestjs/common';
 import { CONFIG } from '../../../utils/config';
 import { ApiResponse } from '../../../utils/response.utils';
 import { ProductReviewService } from './product-review.service';
@@ -41,21 +41,21 @@ export class ProductReviewController {
 	@Get('/comment/:id')
 	async findAllforCustomer(
 		@Query() dto: ProductReviewFilterDto,
-		@Param('id') id: string
+		@Param('id', ParseUUIDPipe) id: string
 	): Promise<ApiResponse<{ data: ProductReviewInterface[]; total: number; page: number; limit: number; pageCount: number; }>> {
 		return await this.service.findAllforCustomer(dto, id);
 	}
 
 	@Roles(Role.CUSTOMER)
 	@Get(':id')
-	async findOne(@Param('id') id: string): Promise<ApiResponse<ProductReviewResponse>> {
+	async findOne(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<ProductReviewResponse>> {
 		return await this.service.findOne(id);
 	}
 
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
 	@Delete(':id')
-	async remove(@Param('id') id: string): Promise<ApiResponse<boolean>> {
+	async remove(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<boolean>> {
 		return await this.service.remove(id);
 	}
 

@@ -91,6 +91,30 @@ export const EnvSchema = z
 		EMAIL_SENDER_NAME: z.string().default('BazaarBound'),
 		EMAIL_SENDER_MAIL: z.string().email('EMAIL_SENDER_MAIL must be a valid email address').optional(),
 
+		// Optional secrets with documented fallbacks (see configs/secrets.ts)
+		SMTP_ENCRYPTION_KEY: z.string().min(32, 'SMTP_ENCRYPTION_KEY must have at least 32 characters').optional(),
+		OTP_PEPPER: z.string().min(32, 'OTP_PEPPER must have at least 32 characters').optional(),
+
+		// Cookies
+		COOKIE_DOMAIN: z.string().optional(),
+		COOKIE_SAMESITE: z.enum(['lax', 'strict', 'none']).optional(),
+		COOKIE_SECURE: booleanEnv(false),
+
+		// AWS SES (optional mail transport)
+		AWS_REGION: z.string().optional(),
+		AWS_ACCESS_KEY_ID: z.string().optional(),
+		AWS_SECRET_ACCESS_KEY: z.string().optional(),
+		SES_FROM_EMAIL: z.string().email('SES_FROM_EMAIL must be a valid email address').optional(),
+		SES_CONFIGURATION_SET: z.string().optional(),
+
+		// Firebase Admin (optional push / auth)
+		FIREBASE_PROJECT_ID: z.string().optional(),
+		FIREBASE_CLIENT_EMAIL: z.string().optional(),
+		FIREBASE_PRIVATE_KEY: z.string().optional(),
+
+		// Background jobs (cron / outbox workers). See bootstrap/background-jobs.ts
+		RUN_BACKGROUND_JOBS: z.string().optional(),
+
 		// Risk Engine Phone Hashing
 		PHONE_HMAC_SECRET_V1: z.string().optional(),
 		PHONE_HMAC_SECRET_V2: z.string().optional(),
@@ -121,13 +145,20 @@ export const EnvSchema = z
 			});
 		}
 
-		// 🛡️ Invariant 2: Guest Checkout Secret In Production
-		if (data.ENABLE_GUEST_CHECKOUT && isProd && !data.GUEST_ORDER_TOKEN_SECRET) {
-			ctx.addIssue({
-				code: z.ZodIssueCode.custom,
-				path: ['GUEST_ORDER_TOKEN_SECRET'],
-				message: '[SECURITY REJECTION] GUEST_ORDER_TOKEN_SECRET is required in production when guest checkout is enabled.',
-			});
+		// 🛡️ Invariant 2: Key separation in production — every purpose has its own secret
+		if (isProd) {
+			const purposeSecrets: Array<[keyof typeof data, string | undefined]> = [['JWT_REFRESH_SECRET', data.JWT_REFRESH_SECRET]];
+			if (data.ENABLE_GUEST_CHECKOUT) purposeSecrets.push(['GUEST_ORDER_TOKEN_SECRET', data.GUEST_ORDER_TOKEN_SECRET]);
+			for (const [key, value] of purposeSecrets) {
+				if (!value) {
+					ctx.addIssue({ code: z.ZodIssueCode.custom, path: [key], message: `[SECURITY REJECTION] ${key} is required in production.` });
+				} else if (value === data.JWT_SECRET) {
+					ctx.addIssue({ code: z.ZodIssueCode.custom, path: [key], message: `[SECURITY REJECTION] ${key} must differ from JWT_SECRET.` });
+				}
+			}
+			if (!data.ALLOWED_ORIGINS || data.ALLOWED_ORIGINS.trim().length === 0) {
+				ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['ALLOWED_ORIGINS'], message: 'ALLOWED_ORIGINS is required in production (comma-separated https origins).' });
+			}
 		}
 
 		// 🛡️ Invariant 3: URL Protocol & Host Inspection
@@ -253,13 +284,8 @@ export function validateEnv(config: Record<string, unknown>): ValidatedEnv {
 	);
 	const isProd = resolvedConfig.NODE_ENV === 'production' || process.env.NODE_ENV === 'production' || isVercel;
 
-	// 🛡️ Intelligent Fallback 1: GUEST_ORDER_TOKEN_SECRET & JWT_REFRESH_SECRET fall back to JWT_SECRET
-	if (!resolvedConfig.GUEST_ORDER_TOKEN_SECRET && resolvedConfig.JWT_SECRET) {
-		resolvedConfig.GUEST_ORDER_TOKEN_SECRET = resolvedConfig.JWT_SECRET;
-	}
-	if (!resolvedConfig.JWT_REFRESH_SECRET && resolvedConfig.JWT_SECRET) {
-		resolvedConfig.JWT_REFRESH_SECRET = resolvedConfig.JWT_SECRET;
-	}
+	// Purpose-specific secrets are NOT copied from JWT_SECRET here; configs/secrets.ts
+	// falls back only outside production, and the schema below rejects a missing one in production.
 
 	// 🛡️ Intelligent Fallback 2: BACKEND_PUBLIC_URL auto-heal for Vercel / Production
 	const backendUrlStr = String(resolvedConfig.BACKEND_PUBLIC_URL || '').trim();

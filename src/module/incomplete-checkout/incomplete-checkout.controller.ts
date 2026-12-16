@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Patch, Post, Query, Req, UseGuards, ParseUUIDPipe } from '@nestjs/common';
 import { Request } from 'express';
 import { CONFIG } from '../../utils/config';
 import { Public } from '../../decorators/public.decorator';
@@ -57,7 +57,7 @@ export class IncompleteCheckoutController {
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     @Get(':id')
-    async getDetails(@Param('id') id: string) {
+    async getDetails(@Param('id', ParseUUIDPipe) id: string) {
         return await this.service.getCheckoutDetails(id);
     }
 
@@ -68,7 +68,7 @@ export class IncompleteCheckoutController {
     @Roles(Role.ADMIN)
     @Post(':id/activity')
     async logActivity(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Body() dto: CreateRecoveryActivityDto,
         @Req() req: Request
     ) {
@@ -83,7 +83,7 @@ export class IncompleteCheckoutController {
     @Roles(Role.ADMIN)
     @Patch(':id/status')
     async updateStatus(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Body() dto: UpdateCheckoutStatusDto,
         @Req() req: Request
     ) {
@@ -97,7 +97,7 @@ export class IncompleteCheckoutController {
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     @Post(':id/convert-to-order')
-    async convertToOrder(@Param('id') id: string, @Req() req: Request) {
+    async convertToOrder(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         const adminId = (req.user as any)?.id;
         return await this.service.convertToOrder(id, adminId);
     }

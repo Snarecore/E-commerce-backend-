@@ -1,5 +1,5 @@
 import { UploadPolicy, uploadOptions } from '../../common/upload/upload.policy';
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UploadedFiles, UseGuards, UseInterceptors } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UploadedFiles, UseGuards, UseInterceptors, ParseUUIDPipe } from '@nestjs/common';
 import { CONFIG } from '../../utils/config';
 import { UserService } from './user.service';
 import { ApiResponse } from '../../utils/response.utils';
@@ -73,7 +73,7 @@ export class UserController {
     @Roles(Role.ADMIN)
     @RequirePermission('users:delete', 'admins:delete')
     @Delete(':id')
-    async remove(@Req() req: Request, @Param('id') id: string): Promise<ApiResponse<boolean>> {
+    async remove(@Req() req: Request, @Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<boolean>> {
         // Removing an admin needs admins:delete, so users:delete cannot be used to remove admins
         await this.adminPermissionService.assertCanDeleteUser((req.user as { id: string }).id, id);
         return await this.userService.remove(id);

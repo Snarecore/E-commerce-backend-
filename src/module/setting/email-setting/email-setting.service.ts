@@ -5,6 +5,7 @@ import { UpdateEmailSettingDto } from './dto/update-email-setting.dto';
 import { TestEmailSettingDto } from './dto/test-email-setting.dto';
 import { EmailProviderType, EmailSetting } from './entities/email-setting.entity';
 import { encryptSmtpPassword, decryptSmtpPassword } from '../../../utils/smtp-crypto.util';
+import { getSmtpEncryptionKey } from '../../../configs/secrets';
 import * as nodemailer from 'nodemailer';
 
 @Injectable()
@@ -19,7 +20,7 @@ export class EmailSettingService {
     ) {}
 
     private getSecret(): string {
-        return this.configService.get<string>('SMTP_ENCRYPTION_KEY') || this.configService.get<string>('JWT_SECRET') || process.env.JWT_SECRET || 'bazaarbound_smtp_secret_2026';
+        return getSmtpEncryptionKey((key) => this.configService.get<string>(key));
     }
 
     /**

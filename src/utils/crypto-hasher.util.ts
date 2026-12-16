@@ -21,8 +21,8 @@ export function createSha256(data: string): string {
  * Ensures resistance against offline brute force even if database rows leak.
  */
 export function createPepperedOtpHash(rawOtp: string, pepper: string): string {
-    const secretPepper = pepper || 'default_bazaarbound_secure_otp_pepper_2026';
-    return crypto.createHmac('sha256', secretPepper).update(rawOtp.trim()).digest('hex');
+    if (!pepper) throw new Error('OTP pepper is missing');
+    return crypto.createHmac('sha256', pepper).update(rawOtp.trim()).digest('hex');
 }
 
 /**

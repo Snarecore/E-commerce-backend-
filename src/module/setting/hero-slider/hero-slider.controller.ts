@@ -11,6 +11,7 @@ import {
     UploadedFiles,
     Query,
     UseGuards,
+    ParseUUIDPipe,
 } from '@nestjs/common';
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import { CONFIG } from '../../../utils/config';
@@ -67,7 +68,7 @@ export class HeroSliderController {
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     @Get(':id')
-    async findOne(@Param('id') id: string): Promise<ApiResponse<HeroSlider>> {
+    async findOne(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<HeroSlider>> {
         return await this.service.findOne(id);
     }
 
@@ -76,7 +77,7 @@ export class HeroSliderController {
     @Patch(':id')
     @UseInterceptors(FileFieldsInterceptor([{ name: 'image', maxCount: 1 }], uploadOptions(UploadPolicy.ADMIN_MEDIA)))
     async update(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Body() dto: UpdateHeroSliderDto,
         @UploadedFiles()
         files: {
@@ -89,7 +90,7 @@ export class HeroSliderController {
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     @Delete(':id')
-    async remove(@Param('id') id: string): Promise<ApiResponse<boolean>> {
+    async remove(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<boolean>> {
         return await this.service.remove(id);
     }
 }

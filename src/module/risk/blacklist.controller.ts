@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Query,
@@ -15,11 +16,9 @@ import { JwtAuthGuard } from '../../guards/jwt-auth.guard';
 import { RolesGuard } from '../../guards/role.guard';
 import { Roles } from '../../decorators/role.decorator';
 import { Role } from '../../enums/role.enum';
-import {
-  BlacklistSubjectTypeEnum,
-  BlacklistSeverityEnum,
-  ReasonCodeEnum,
-} from './entity/blacklist.entity';
+import { BlacklistSubjectTypeEnum } from './entity/blacklist.entity';
+import { BlacklistListQueryDto, CreateBlacklistDto, EvaluateRiskQueryDto, RevokeBlacklistDto } from './dto/blacklist.dto';
+import { ResponseUtils } from '../../utils/response.utils';
 
 import { PhoneHashService } from './services/phone-hash.service';
 import { PermissionModule, RequirePermission } from '../../decorators/permission.decorator';
@@ -40,47 +39,25 @@ export class BlacklistController {
   @RequirePermission('blacklist:read', 'orders:read')
   @Get('evaluate')
   async evaluateCustomerRisk(
-    @Query('phone') phone?: string,
-    @Query('email') email?: string,
-    @Query('ip') ip?: string,
+    @Query() query: EvaluateRiskQueryDto,
   ) {
     const data = await this.blacklistService.evaluateRiskForCustomer({
-      phone,
-      email,
-      ipAddress: ip,
+      phone: query.phone,
+      email: query.email,
+      ipAddress: query.ip,
     });
-    return {
-      statusCode: 200,
-      message: 'Risk evaluated successfully',
-      data,
-    };
+    return ResponseUtils.successResponseHandler(200, 'Risk evaluated successfully', 'data', data);
   }
 
   @Get()
-  async getBlacklist(@Query() query: any) {
+  async getBlacklist(@Query() query: BlacklistListQueryDto) {
     const data = await this.blacklistService.listBlacklists(query);
-    return {
-      statusCode: 200,
-      message: 'Blacklist retrieved successfully',
-      data,
-    };
+    return ResponseUtils.successResponseHandler(200, 'Blacklist retrieved successfully', 'data', data);
   }
 
   @Post()
   async createBlacklist(
-    @Body()
-    dto: {
-      subjectType: BlacklistSubjectTypeEnum;
-      valueHash?: string;
-      displayValue?: string;
-      ipAddress?: string;
-      networkAddress?: string;
-      prefixLength?: number;
-      severity: BlacklistSeverityEnum;
-      reasonCode: ReasonCodeEnum;
-      note?: string;
-      expiresAt?: Date | null;
-    },
+    @Body() dto: CreateBlacklistDto,
     @Req() req: any,
   ) {
     const adminId = req.user?.id || req.user?.userId || 'admin';
@@ -99,17 +76,13 @@ export class BlacklistController {
       valueHash,
       adminId,
     });
-    return {
-      statusCode: 201,
-      message: 'Blacklist entry created successfully',
-      data: result,
-    };
+    return ResponseUtils.successResponseHandler(201, 'Blacklist entry created successfully', 'data', result);
   }
 
   @Patch(':id')
   async revokeBlacklist(
-    @Param('id') id: string,
-    @Body() body: { reason?: string },
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: RevokeBlacklistDto,
     @Req() req: any,
   ) {
     const adminId = req.user?.id || req.user?.userId || 'admin';
@@ -118,10 +91,6 @@ export class BlacklistController {
       adminId,
       body?.reason,
     );
-    return {
-      statusCode: 200,
-      message: 'Blacklist entry revoked successfully',
-      data: result,
-    };
+    return ResponseUtils.successResponseHandler(200, 'Blacklist entry revoked successfully', 'data', result);
   }
 }

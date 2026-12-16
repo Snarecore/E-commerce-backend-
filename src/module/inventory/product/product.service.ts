@@ -8,7 +8,8 @@ import { ProductInterface } from './type/product.type';
 import { Product } from './entities/product.entity';
 import { UpdateProductDto } from './dto/update-product.dto';
 import { ProductImageGalleryRepository } from '../product-image-gallery/product-image-gallery.repository';
-import { Between, DataSource, EntityTarget, FindOptionsOrder, ILike, In, LessThanOrEqual, MoreThan, MoreThanOrEqual } from 'typeorm';
+import { ProductImageGallery } from '../product-image-gallery/entities/product-image-gallery.entity';
+import { Between, DataSource, EntityManager, EntityTarget, FindOptionsOrder, ILike, In, LessThanOrEqual, MoreThan, MoreThanOrEqual } from 'typeorm';
 import { ProductFilter } from './type/product-filter.type';
 import { ProductFilterDto } from './dto/product-filter.dto';
 import { UpdateProductStatusDto } from './dto/update-product-status.dto';
@@ -138,40 +139,35 @@ export class ProductService {
                 fileUrlPromise = this.spaceService.uploadFile(files.fileUrl[0], 'product');
             }
 
-            const [uploadedFeaturedImage, uploadedFileUrl] = await Promise.all([
+            const galleryPromise: Promise<(string | undefined)[]> = files?.productImages?.length
+                ? Promise.all(files.productImages.map((image) => this.spaceService.uploadFile(image, 'product')))
+                : Promise.resolve([]);
+
+            // Uploads run before the transaction so no DB lock is held during network I/O.
+            const [uploadedFeaturedImage, uploadedFileUrl, uploadedGallery] = await Promise.all([
                 featuredImagePromise,
-                fileUrlPromise
+                fileUrlPromise,
+                galleryPromise
             ]);
 
             if (uploadedFeaturedImage) dto.featuredImage = uploadedFeaturedImage;
             if (uploadedFileUrl) dto.fileUrl = uploadedFileUrl;
+            const galleryUrls = uploadedGallery.filter((url): url is string => Boolean(url));
 
-            const output = (await this.repository.create({ ...dto, slug, isApprove: true, status: true })) as Product | null;
-            if (!output) {
-                throw new HttpException(
-                    'Something went wrong! Please try again.',
-                    HttpStatus.INTERNAL_SERVER_ERROR
-                );
-            }
-
-            if (files?.productImages?.length) {
-                const uploadedImages = await Promise.all(
-                    files.productImages.map((image) => this.spaceService.uploadFile(image, 'product'))
-                );
-
-                const galleryRecords = uploadedImages
-                    .filter((url): url is string => Boolean(url))
-                    .map((url) => ({
-                        productId: output.id,
-                        imageUrl: url
-                    }));
-
-                if (galleryRecords.length > 0) {
-                    await Promise.all(
-                        galleryRecords.map((record) => this.productImageGalleryRepository.create(record))
+            // Product and its gallery are written together: either both exist or neither does.
+            const output = await this.dataSource.transaction(async (manager) => {
+                const now = new Date();
+                const product = await manager.save(
+                    manager.create(Product, { ...dto, slug, isApprove: true, status: true, createdAt: now, updatedAt: now } as any)
+                ) as unknown as Product;
+                if (galleryUrls.length > 0) {
+                    await manager.insert(
+                        ProductImageGallery,
+                        galleryUrls.map((imageUrl) => ({ productId: product.id, imageUrl, createdAt: now, updatedAt: now }))
                     );
                 }
-            }
+                return product;
+            });
 
             if (this.auditLogService && output) {
                 this.auditLogService.createAsyncLog({
@@ -515,7 +511,6 @@ export class ProductService {
             delete dto.quantity;
             delete dto.sizeStock;
             if (productIsSized) delete dto.sizesString;
-            const { staleStockIgnored } = await this.applyCatalogSizeEdit(id, requestedStock);
 
             let featuredImagePromise: Promise<string | undefined> = Promise.resolve(output.featuredImage);
             if (files?.featuredImage?.[0]) {
@@ -547,16 +542,6 @@ export class ProductService {
             const validNewProductImages = (uploadedProductImages || []).filter((url): url is string => Boolean(url));
             const finalProductImages = [...existingImages, ...validNewProductImages];
 
-            await this.productImageGalleryRepository.deleteByQuery({ productId: id });
-            await Promise.all(
-                finalProductImages.map((imageUrl) =>
-                    this.productImageGalleryRepository.create({
-                        productId: id,
-                        imageUrl
-                    })
-                )
-            );
-
             const { existingProductImages, sizes, productImages, ...payload } = dto as any;
             if (!payload.vendorId || payload.vendorId === 'undefined' || payload.vendorId === 'null') {
                 delete payload.vendorId;
@@ -564,7 +549,24 @@ export class ProductService {
             if (!payload.vendorName || payload.vendorName === 'undefined' || payload.vendorName === 'null') {
                 delete payload.vendorName;
             }
-            const response = await this.repository.update(id, payload);
+
+            // Size edit, gallery replacement and the product row commit together, so a failure
+            // part-way can no longer leave the product without its images.
+            const { staleStockIgnored } = await this.dataSource.transaction(async (manager) => {
+                const sizeResult = await this.applyCatalogSizeEdit(manager, id, requestedStock);
+                await manager.delete(ProductImageGallery, { productId: id });
+                if (finalProductImages.length > 0) {
+                    const now = new Date();
+                    await manager.insert(
+                        ProductImageGallery,
+                        finalProductImages.map((imageUrl: string) => ({ productId: id, imageUrl, createdAt: now, updatedAt: now }))
+                    );
+                }
+                await manager.update(Product, id, payload);
+                return sizeResult;
+            });
+
+            const response = await this.repository.findOne(id);
             if (!response) {
                 throw new HttpException(
                     'Something went wrong! Please try again.',
@@ -612,18 +614,17 @@ export class ProductService {
      * from the edit form's copy). See planCatalogSizeEdit for the rules.
      */
     private async applyCatalogSizeEdit(
+        manager: EntityManager,
         id: string,
         requested: { quantity?: unknown; sizeStock?: unknown }
     ): Promise<{ staleStockIgnored: boolean }> {
-        return this.dataSource.transaction(async (manager) => {
-            const locked = await manager.findOne(Product, { where: { id }, lock: { mode: 'pessimistic_write' } });
-            if (!locked) throw new HttpException('Data does not exist!', HttpStatus.BAD_REQUEST);
-            const plan = planCatalogSizeEdit({ quantity: locked.quantity, sizeStock: locked.sizeStock }, requested);
-            if (plan.sizeStock !== undefined) {
-                await manager.update(Product, id, { sizeStock: plan.sizeStock, sizesString: plan.sizesString as any });
-            }
-            return { staleStockIgnored: plan.staleStockIgnored };
-        });
+        const locked = await manager.findOne(Product, { where: { id }, lock: { mode: 'pessimistic_write' } });
+        if (!locked) throw new HttpException('Data does not exist!', HttpStatus.BAD_REQUEST);
+        const plan = planCatalogSizeEdit({ quantity: locked.quantity, sizeStock: locked.sizeStock }, requested);
+        if (plan.sizeStock !== undefined) {
+            await manager.update(Product, id, { sizeStock: plan.sizeStock, sizesString: plan.sizesString as any });
+        }
+        return { staleStockIgnored: plan.staleStockIgnored };
     }
 
     async updateProductStaus(id: string, dto: UpdateProductStatusDto): Promise<ApiResponse<Product>> {

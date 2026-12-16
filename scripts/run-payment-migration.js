@@ -29,7 +29,7 @@ async function runMigration() {
     await ds.initialize();
     console.log('Database connected successfully!');
 
-    const sqlFilePath = path.join(__dirname, '../database/migrations/create_payments_system_schema.sql');
+    const sqlFilePath = path.join(__dirname, '../database/legacy-sql/create_payments_system_schema.sql');
     const sqlContent = fs.readFileSync(sqlFilePath, 'utf8');
 
     console.log('Executing payments system schema migration & backfill...');

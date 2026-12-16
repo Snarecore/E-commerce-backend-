@@ -1,4 +1,4 @@
-import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Param, Query, UseGuards, ParseUUIDPipe } from '@nestjs/common';
 import { AuditLogService } from './audit-log.service';
 import { AuditLogFilterDto } from './dto/audit-log-filter.dto';
 import { JwtAuthGuard } from '../../guards/jwt-auth.guard';
@@ -26,7 +26,7 @@ export class AuditLogController {
     }
 
     @Get(':id')
-    async findOne(@Param('id') id: string) {
+    async findOne(@Param('id', ParseUUIDPipe) id: string) {
         return await this.auditLogService.findOne(id);
     }
 }

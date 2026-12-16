@@ -52,7 +52,8 @@ export default async function handler(req: any, res: any) {
 			res.status(500).json({
 				statusCode: 500,
 				message: 'Internal server error during application bootstrap',
-				error: error?.message || 'Server failed to initialize',
+				// Details (env names, DB hosts) stay in the server log, never in the response
+				...(process.env.NODE_ENV !== 'production' && { error: error?.message || 'Server failed to initialize' }),
 			});
 		}
 	}

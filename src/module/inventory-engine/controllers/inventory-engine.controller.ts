@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Body, Param, Query, UseGuards, Req } from '@nestjs/common';
+import { Controller, Get, Post, Body, Param, Query, UseGuards, Req, ParseUUIDPipe } from '@nestjs/common';
 import { CONFIG } from '../../../utils/config';
 import { ResponseUtils, ApiResponse } from '../../../utils/response.utils';
 import { InventoryEngineService } from '../services/inventory-engine.service';
@@ -98,7 +98,7 @@ export class InventoryEngineController {
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     @Get('adjustments/:id')
-    async getAdjustmentById(@Param('id') id: string): Promise<ApiResponse<any>> {
+    async getAdjustmentById(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<any>> {
         const result = await this.inventoryService.getAdjustmentById(id);
         return ResponseUtils.successResponseHandler(
             CONFIG.HTTP_200,
@@ -130,7 +130,7 @@ export class InventoryEngineController {
     @RequirePermission('stock_adjustment:update')
     @Post('adjustments/:id/approve')
     async approveAdjustment(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Req() req: Request
     ): Promise<ApiResponse<any>> {
         const user = (req as any).user;
@@ -148,7 +148,7 @@ export class InventoryEngineController {
     @RequirePermission('stock_adjustment:update')
     @Post('adjustments/:id/reject')
     async rejectAdjustment(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Body('reason') reason: string,
         @Req() req: Request
     ): Promise<ApiResponse<any>> {

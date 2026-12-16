@@ -11,6 +11,7 @@ import {
     UploadedFiles,
     Query,
     UseGuards,
+    ParseUUIDPipe,
 } from '@nestjs/common';
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import { CONFIG } from '../../../utils/config';
@@ -68,7 +69,7 @@ export class FirstCategoryController {
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     @Get(':id')
-    async findOne(@Param('id') id: string): Promise<ApiResponse<FirstCategory>> {
+    async findOne(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<FirstCategory>> {
         return await this.service.findOne(id);
     }
 
@@ -77,7 +78,7 @@ export class FirstCategoryController {
     @Patch(':id')
     @UseInterceptors(FileFieldsInterceptor([{ name: 'bannerImage', maxCount: 1 }, { name: 'image', maxCount: 1 }], uploadOptions(UploadPolicy.ADMIN_MEDIA)))
     async update(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Body() dto: UpdateFirstCategoryDto,
         @UploadedFiles()
         files: {
@@ -91,7 +92,7 @@ export class FirstCategoryController {
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     @Delete(':id')
-    async remove(@Param('id') id: string): Promise<ApiResponse<boolean>> {
+    async remove(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<boolean>> {
         return await this.service.remove(id);
     }
 }

@@ -9,6 +9,7 @@ import {
     UseGuards,
     Req,
     Query,
+    ParseUUIDPipe,
 } from '@nestjs/common';
 import { CONFIG } from '../../../utils/config';
 import { ApiResponse } from '../../../utils/response.utils';
@@ -48,21 +49,21 @@ export class PageMetaController {
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     @Get(':id')
-    async findOne(@Param('id') id: string): Promise<ApiResponse<PageMeta>> {
+    async findOne(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<PageMeta>> {
         return await this.service.findOne(id);
     }
 
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     @Patch(':id')
-    async update(@Param('id') id: string, @Body() dto: UpdatePageMetaDto): Promise<ApiResponse<PageMeta>> {
+    async update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdatePageMetaDto): Promise<ApiResponse<PageMeta>> {
         return await this.service.update(id, dto);
     }
 
     @UseGuards(JwtAuthGuard, RolesGuard)
     @Roles(Role.ADMIN)
     @Delete(':id')
-    async remove(@Param('id') id: string): Promise<ApiResponse<boolean>> {
+    async remove(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<boolean>> {
         return await this.service.remove(id);
     }
 }

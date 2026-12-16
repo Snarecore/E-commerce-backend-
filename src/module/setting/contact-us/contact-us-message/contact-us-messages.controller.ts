@@ -1,5 +1,5 @@
 import { Throttle } from '@nestjs/throttler';
-import { Controller, Get, Post, Body, Patch, Param, Delete, UseGuards, Query } from '@nestjs/common';
+import { Controller, Get, Post, Body, Patch, Param, Delete, UseGuards, Query, ParseUUIDPipe } from '@nestjs/common';
 import { CONFIG } from '../../../../utils/config';
 import { ApiResponse } from '../../../../utils/response.utils';
 import { ContactUsMessageService } from './contact-us-message.service';
@@ -55,7 +55,7 @@ export class ContactUsMessageController {
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
 	@Get(':id')
-	async findOne(@Param('id') id: string): Promise<ApiResponse<ContactUsMessage>> {
+	async findOne(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<ContactUsMessage>> {
 		return await this.service.findOne(id);
 	}
 
@@ -63,7 +63,7 @@ export class ContactUsMessageController {
 	@Roles(Role.ADMIN)
 	@Patch(':id')
 	async update(
-		@Param('id') id: string, 
+		@Param('id', ParseUUIDPipe) id: string, 
 		@Body() dto: UpdateContactUsMessageDto
 	): Promise<ApiResponse<ContactUsMessage>> {
 		return await this.service.update(id, dto);
@@ -72,7 +72,7 @@ export class ContactUsMessageController {
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
 	@Delete(':id')
-	async remove(@Param('id') id: string): Promise<ApiResponse<boolean>> {
+	async remove(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<boolean>> {
 		return await this.service.remove(id);
 	}
 }

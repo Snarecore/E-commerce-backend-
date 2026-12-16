@@ -1,4 +1,4 @@
-import { HttpException, HttpStatus, Injectable, InternalServerErrorException } from "@nestjs/common";
+import { HttpException, HttpStatus, Injectable, InternalServerErrorException, Logger } from "@nestjs/common";
 import { ResponseUtils } from '../../utils/response.utils';
 import { MainCategoryRepository } from "../inventory/main-category/main-category.repository";
 import { FirstCategoryRepository } from "../inventory/first-category/first-category.repository";
@@ -40,6 +40,8 @@ import { resolvePagination } from '../../utils/pagination.util';
 
 @Injectable()
 export class SiteFrontendService {
+    private readonly logger = new Logger(SiteFrontendService.name);
+
     constructor(
         private readonly mainCategoryRepository: MainCategoryRepository,
         private readonly firstCategoryRepository: FirstCategoryRepository,
@@ -691,6 +693,7 @@ export class SiteFrontendService {
                     sales: Number(r.sales) || 0
                 }));
             } catch (err) {
+                this.logger.warn(`Dashboard widget 'topCategories' failed: ${err instanceof Error ? err.message : String(err)}`);
                 topCategories = [];
             }
 
@@ -701,7 +704,8 @@ export class SiteFrontendService {
                         category: c.name,
                         sales: 0
                     }));
-                } catch {
+                } catch (err) {
+                    this.logger.warn(`Dashboard widget 'fallbackCategories' failed: ${err instanceof Error ? err.message : String(err)}`);
                     topCategories = [];
                 }
             }
@@ -722,7 +726,8 @@ export class SiteFrontendService {
                     GROUP BY DATE_FORMAT(createdAt, '%Y-%m')
                     ORDER BY month ASC
                 `, [currentYear]);
-            } catch {
+            } catch (err) {
+                this.logger.warn(`Dashboard widget 'monthlySales' failed: ${err instanceof Error ? err.message : String(err)}`);
                 monthlySalesRaw = [];
             }
 
@@ -740,7 +745,8 @@ export class SiteFrontendService {
                     GROUP BY DATE_FORMAT(o.createdAt, '%Y-%m')
                     ORDER BY month ASC
                 `, [currentYear]);
-            } catch {
+            } catch (err) {
+                this.logger.warn(`Dashboard widget 'monthlyCommissions' failed: ${err instanceof Error ? err.message : String(err)}`);
                 monthlyCommissionsRaw = [];
             }
 
@@ -770,7 +776,8 @@ export class SiteFrontendService {
                       AND YEAR(createdAt) = ?
                     GROUP BY MONTH(createdAt)
                 `, [currentYear]);
-            } catch {
+            } catch (err) {
+                this.logger.warn(`Dashboard widget 'customerRegistrations' failed: ${err instanceof Error ? err.message : String(err)}`);
                 customerRegRaw = [];
             }
 
@@ -790,7 +797,8 @@ export class SiteFrontendService {
                       AND YEAR(createdAt) = ?
                     GROUP BY MONTH(createdAt)
                 `, [currentYear]);
-            } catch {
+            } catch (err) {
+                this.logger.warn(`Dashboard widget 'orderVolume' failed: ${err instanceof Error ? err.message : String(err)}`);
                 orderVolumeRaw = [];
             }
 
@@ -813,7 +821,7 @@ export class SiteFrontendService {
                     currentWeekEarnings = Number(weeklyEarningsRaw[0].currentWeekEarnings) || 0;
                     previousWeekEarnings = Number(weeklyEarningsRaw[0].previousWeekEarnings) || 0;
                 }
-            } catch {}
+            } catch (err) { this.logger.warn(`Dashboard widget 'weeklyEarnings' failed: ${err instanceof Error ? err.message : String(err)}`); }
 
             let weeklyPercentageChange = 0;
             if (previousWeekEarnings > 0) {
@@ -840,7 +848,7 @@ export class SiteFrontendService {
                     ORDER BY sales DESC
                     LIMIT 5
                 `);
-            } catch {}
+            } catch (err) { this.logger.warn(`Dashboard widget 'bestSellers' failed: ${err instanceof Error ? err.message : String(err)}`); }
 
             const payload = {
                 totalProducts: totalProducts,

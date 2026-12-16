@@ -4,7 +4,8 @@ import * as crypto from 'crypto';
  * Derives a consistent 32-byte key from the application secret.
  */
 function deriveKey(secret: string): Buffer {
-    return crypto.createHash('sha256').update(secret || 'bazaarbound_smtp_secret_2026').digest();
+    if (!secret) throw new Error('SMTP encryption key is missing');
+    return crypto.createHash('sha256').update(secret).digest();
 }
 
 /**

@@ -42,21 +42,9 @@ import { NotificationModule } from './module/notification/notification.module';
 import { MessageModule } from './module/chat/message/message.module';
 import { ConversationModule } from './module/chat/conversation/conversation.module';
 import { PageMetaModule } from './module/seo/page-meta/page-meta.module';
-import { ScheduleModule } from '@nestjs/schedule';
 import { CourierModule } from './module/courier/courier.module';
 import { ProductSeoModule } from './module/seo/product-meta/product-seo.module';
-import { PolicyOneCmsModule } from './module/setting/policy/policy-one-cms/policy-one-cms.module';
-import { PolicyTwoCmsModule } from './module/setting/policy/policy-two-cms/policy-two-cms.module';
-import { PolicyThreeCmsModule } from './module/setting/policy/policy-three-cms/policy-three-cms.module';
-import { PolicyFourCmsModule } from './module/setting/policy/policy-four-cms/policy-four-cms.module';
-import { PolicyFiveCmsModule } from './module/setting/policy/policy-five-cms/policy-five-cms.module';
-import { PolicySixCmsModule } from './module/setting/policy/policy-six-cms/policy-six-cms.module';
-import { PolicySevenCmsModule } from './module/setting/policy/policy-seven-cms/policy-seven-cms.module';
-import { PolicyEightCmsModule } from './module/setting/policy/policy-eight-cms/policy-eight-cms.module';
-import { PolicyNineCmsModule } from './module/setting/policy/policy-nine-cms/policy-nine-cms.module';
-import { PolicyTenCmsModule } from './module/setting/policy/policy-ten-cms/policy-ten-cms.module';
-import { PolicyElevenCmsModule } from './module/setting/policy/policy-eleven-cms/policy-eleven-cms.module';
-import { PolicyTwelveCmsModule } from './module/setting/policy/policy-twelve-cms/policy-twelve-cms.module';
+import { PolicyCmsModule } from './module/setting/policy/policy-cms/policy-cms.module';
 import { ProductCommentModule } from './module/inventory/product-comment/product-comment.module';
 import { MailerModule } from '@nestjs-modules/mailer';
 import { join } from 'path';
@@ -78,6 +66,7 @@ import { RiskModule } from './module/risk/risk.module';
 import { InventoryEngineModule } from './module/inventory-engine/inventory-engine.module';
 import { IncompleteCheckoutModule } from './module/incomplete-checkout/incomplete-checkout.module';
 import { AppController } from './app.controller';
+import { backgroundJobModules } from './bootstrap/background-jobs';
 
 @Module({
 	controllers: [AppController],
@@ -126,8 +115,12 @@ import { AppController } from './app.controller';
 				};
 			}
 		}),
-		TypeOrmModule.forRoot(getTypeOrmConfig()),
-		ScheduleModule.forRoot(),
+		// Built after ConfigModule has validated the environment, from the validated values
+		TypeOrmModule.forRootAsync({
+			inject: [ConfigService],
+			useFactory: (config: ConfigService) => getTypeOrmConfig(config),
+		}),
+		...backgroundJobModules(),
 		SpaceModule,
 		AuthModule,
 		UserModule,
@@ -159,18 +152,7 @@ import { AppController } from './app.controller';
 		ConversationModule,
 		PageMetaModule,
 		ProductSeoModule,
-		PolicyOneCmsModule,
-		PolicyTwoCmsModule,
-		PolicyThreeCmsModule,
-		PolicyFourCmsModule,
-		PolicyFiveCmsModule,
-		PolicySixCmsModule,
-		PolicySevenCmsModule,
-		PolicyEightCmsModule,
-		PolicyNineCmsModule,
-		PolicyTenCmsModule,
-		PolicyElevenCmsModule,
-		PolicyTwelveCmsModule,
+		PolicyCmsModule,
 		ProductCommentModule,
 		EmailServiceModule,
 		EmailSettingModule,

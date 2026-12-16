@@ -1,5 +1,5 @@
 import { UploadPolicy, uploadOptions } from '../../../common/upload/upload.policy';
-import { Controller, Get, Post, Body, Patch, Param, Delete, UseInterceptors, UploadedFiles, Query, UseGuards, Req } from '@nestjs/common';
+import { Controller, Get, Post, Body, Patch, Param, Delete, UseInterceptors, UploadedFiles, Query, UseGuards, Req, ParseUUIDPipe } from '@nestjs/common';
 import { FileFieldsInterceptor } from "@nestjs/platform-express";
 import { CONFIG } from '../../../utils/config';
 import { UploadMulterFile } from '../../space-module/space-service';
@@ -64,13 +64,13 @@ export class ProductController {
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
 	@Get('/admin-product/:id')
-	async findOneForAdmin(@Param('id') id: string): Promise<ApiResponse<ProductInterface>> {
+	async findOneForAdmin(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<ProductInterface>> {
 		return await this.service.findOneForAdmin(id);
 	}
 
 	@Public()
 	@Get(':id')
-	async findOne(@Param('id') id: string): Promise<ApiResponse<ProductInterface>> {
+	async findOne(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<ProductInterface>> {
 		return await this.service.findOne(id);
 	}
 
@@ -83,7 +83,7 @@ export class ProductController {
 			{ name: 'fileUrl', maxCount: 1 }
         ], uploadOptions(UploadPolicy.ADMIN_MEDIA)))
 	async update(
-		@Param('id') id: string, 
+		@Param('id', ParseUUIDPipe) id: string, 
 		@Body() dto: UpdateProductDto,
 		@UploadedFiles() files: {
             featuredImage?: UploadMulterFile,
@@ -98,7 +98,7 @@ export class ProductController {
 	@Roles(Role.ADMIN)
 	@Patch('/update-status/:id')
 	async updateProductStaus(
-		@Param('id') id: string,
+		@Param('id', ParseUUIDPipe) id: string,
 		@Body() dto: UpdateProductStatusDto
 	): Promise<ApiResponse<Product>> {
 		return await this.service.updateProductStaus(id, dto);
@@ -107,7 +107,7 @@ export class ProductController {
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
 	@Delete(':id')
-	async remove(@Param('id') id: string): Promise<ApiResponse<boolean>> {
+	async remove(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<boolean>> {
 		return await this.service.remove(id);
 	}
 }

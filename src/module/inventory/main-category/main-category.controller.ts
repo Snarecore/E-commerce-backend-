@@ -1,5 +1,5 @@
 import { UploadPolicy, uploadOptions } from '../../../common/upload/upload.policy';
-import { Controller, Get, Post, Body, Patch, Param, Delete, UseInterceptors, UploadedFiles, Query, UseGuards, Req } from '@nestjs/common';
+import { Controller, Get, Post, Body, Patch, Param, Delete, UseInterceptors, UploadedFiles, Query, UseGuards, Req, ParseUUIDPipe } from '@nestjs/common';
 import { FileFieldsInterceptor } from "@nestjs/platform-express";
 import { CONFIG } from '../../../utils/config';
 import { MainCategoryService } from './main-category.service';
@@ -50,7 +50,7 @@ export class MainCategoryController {
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
 	@Get(':id')
-	async findOne(@Param('id') id: string): Promise<ApiResponse<MainCategory>> {
+	async findOne(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<MainCategory>> {
 		return await this.service.findOne(id);
 	}
 
@@ -62,7 +62,7 @@ export class MainCategoryController {
 			{ name: "bannerImage", maxCount: 1 }
         ], uploadOptions(UploadPolicy.ADMIN_MEDIA)))
 	async update(
-		@Param('id') id: string, 
+		@Param('id', ParseUUIDPipe) id: string, 
 		@Body() dto: UpdateMainCategoryDto,
 		@UploadedFiles() files: {
             image?: UploadMulterFile,
@@ -75,7 +75,7 @@ export class MainCategoryController {
 	@UseGuards(JwtAuthGuard, RolesGuard)
 	@Roles(Role.ADMIN)
 	@Delete(':id')
-	async remove(@Param('id') id: string): Promise<ApiResponse<boolean>> {
+	async remove(@Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse<boolean>> {
 		return await this.service.remove(id);
 	}
 }

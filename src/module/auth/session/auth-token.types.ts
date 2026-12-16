@@ -57,8 +57,5 @@ export interface SessionTokens {
 	refreshToken: string;
 }
 
-export const getAccessTokenSecret = (get: (key: string) => string | undefined): string =>
-	get('JWT_SECRET') || process.env.JWT_SECRET || 'dev_jwt_secret_cloth';
-
-export const getRefreshTokenSecret = (get: (key: string) => string | undefined): string =>
-	get('JWT_REFRESH_SECRET') || process.env.JWT_REFRESH_SECRET || getAccessTokenSecret(get);
+// Secret resolution lives in configs/secrets.ts; re-exported for existing imports.
+export { getAccessTokenSecret, getRefreshTokenSecret } from '../../../configs/secrets';

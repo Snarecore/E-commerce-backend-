@@ -2,6 +2,7 @@ import { Controller, Get, Post, Body, Patch, Param, Query, UseGuards, Req, Heade
 import { CONFIG } from '../../utils/config';
 import { ApiResponse } from '../../utils/response.utils';
 import { CreateOrdersDto } from './dto/create-order.dto';
+import { OrderPreviewDto } from './dto/order-preview.dto';
 import { OrdersInterface } from './type/order.type';
 import { Orders } from './entity/order.entity';
 import { OrdersFilterDto } from './dto/order-filter.dto';
@@ -31,11 +32,11 @@ export class OrdersController {
 	@UseGuards(OptionalJwtAuthGuard)
 	@Post('preview')
 	async preview(
-		@Body() dto: any,
+		@Body() dto: OrderPreviewDto,
 		@Req() req: Request
 	): Promise<ApiResponse<any>> {
-		dto.userId = (req.user as any)?.id ?? null;
-		return await this.service.calculateOrderPreview(dto);
+		// The owner comes only from the verified token, never from the body
+		return await this.service.calculateOrderPreview({ ...dto, userId: (req.user as any)?.id ?? undefined });
 	}
 
 	@Public()
