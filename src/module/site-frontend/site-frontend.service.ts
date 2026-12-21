@@ -35,6 +35,7 @@ import { toSafeUser } from "../../utils/safe-user.utils";
 import { storeDayBoundaryUtc, storeLocalDate } from "../../utils/store-time.util";
 import { PageMetaRepository } from "../seo/page-meta/page-meta.repository";
 import { toSafeProduct } from "../../utils/safe-product.util";
+import { buildEffectivePriceSql } from "../../utils/pricing-resolver.util";
 import { ProductSeoRepository } from "../seo/product-meta/product-seo.repository";
 import { omit, omitMany } from "../../utils/helper.utils";
 import { resolvePagination } from '../../utils/pagination.util';
@@ -328,18 +329,10 @@ export class SiteFrontendService {
                 }
             }
 
-            const isMegaActive = Boolean(megaDiscount?.isActive && Number(megaDiscount.discountPercentage) > 0);
-            const megaPct = isMegaActive ? Number(megaDiscount.discountPercentage) : 0;
-
-            const effectivePriceSql = isMegaActive
-                ? `(product.price * (1 - ${megaPct} / 100))`
-                : `(
-                    CASE 
-                        WHEN product.discountType = 'PERCENT' THEN (product.price * (1 - COALESCE(product.discountAmount, 0) / 100))
-                        WHEN product.discountType = 'FLAT' THEN GREATEST(0, product.price - COALESCE(product.discountAmount, 0))
-                        ELSE product.price
-                    END
-                )`;
+            const { sql: effectivePriceSql, params: effectivePriceParams } = buildEffectivePriceSql('product', megaDiscount);
+            if (Object.keys(effectivePriceParams).length > 0) {
+                qb.setParameters(effectivePriceParams);
+            }
 
             const minP = (dto.minPrice !== undefined && !isNaN(Number(dto.minPrice))) ? Number(dto.minPrice) : undefined;
             const maxP = (dto.maxPrice !== undefined && !isNaN(Number(dto.maxPrice))) ? Number(dto.maxPrice) : undefined;

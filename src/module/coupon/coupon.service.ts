@@ -1,10 +1,17 @@
 import { ProductPricingResolver } from "../../utils/pricing.engine";
+import {
+    computePercentageAmount,
+    fromPaisa,
+    toBasisPoints,
+    toPaisaBigInt
+} from '../../utils/pricing-resolver.util';
 import { chargeForClientZone } from '../../configs/delivery-zones';
 import { capCouponDiscount } from '../../utils/order-floor.util';
 import { MegaDiscount } from "../setting/mega-discount/entities/mega-discount.entity";
 import { SINGLETON_MEGA_DISCOUNT_ID } from "../setting/mega-discount/mega-discount.repository";
 import { InjectDataSource } from "@nestjs/typeorm";
-import { DataSource } from "typeorm";
+import { DataSource, In } from "typeorm";
+import { Product } from '../inventory/product/entities/product.entity';
 import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
 import { QueryRunner } from 'typeorm';
 import { ResponseUtils, ApiResponse } from '../../utils/response.utils';
@@ -58,20 +65,46 @@ export class CouponService {
         return Math.round((num + Number.EPSILON) * 100) / 100;
     }
 
-    evaluateCouponDiscount(coupon: Coupon, subtotal: number, deliveryCharge: number): number {
-        let discount = 0;
+    evaluateCouponBreakdown(
+        coupon: Coupon,
+        subtotal: number,
+        deliveryCharge: number
+    ): { merchandiseDiscountAmount: number; shippingDiscountAmount: number; discountAmount: number } {
+        if (coupon.discountType === CouponDiscountType.FREE_SHIPPING) {
+            const shippingDiscountAmount = fromPaisa(toPaisaBigInt(deliveryCharge));
+            return {
+                merchandiseDiscountAmount: 0,
+                shippingDiscountAmount,
+                discountAmount: shippingDiscountAmount
+            };
+        }
+
+        const subtotalPaisa = toPaisaBigInt(subtotal);
+        let discountPaisa = 0n;
+
         if (coupon.discountType === CouponDiscountType.PERCENTAGE) {
-            discount = subtotal * (Number(coupon.discountValue || 0) / 100);
-            if (coupon.maxDiscountAmount && coupon.maxDiscountAmount > 0) {
-                discount = Math.min(discount, Number(coupon.maxDiscountAmount));
+            const pctBps = toBasisPoints(Number(coupon.discountValue || 0));
+            discountPaisa = computePercentageAmount(subtotalPaisa, pctBps);
+            if (coupon.maxDiscountAmount && Number(coupon.maxDiscountAmount) > 0) {
+                const maxCapPaisa = toPaisaBigInt(Number(coupon.maxDiscountAmount));
+                if (discountPaisa > maxCapPaisa) discountPaisa = maxCapPaisa;
             }
         } else if (coupon.discountType === CouponDiscountType.FIXED_AMOUNT) {
-            discount = Math.min(Number(coupon.discountValue || 0), subtotal);
-        } else if (coupon.discountType === CouponDiscountType.FREE_SHIPPING) {
-            return this.roundTwoDecimals(deliveryCharge);
+            const fixedPaisa = toPaisaBigInt(Number(coupon.discountValue || 0));
+            discountPaisa = fixedPaisa > subtotalPaisa ? subtotalPaisa : fixedPaisa;
         }
+
         // Floor price: a coupon never takes the merchandise total below the configured minimum share.
-        return capCouponDiscount(subtotal, discount);
+        const merchandiseDiscountAmount = capCouponDiscount(subtotal, fromPaisa(discountPaisa));
+        return {
+            merchandiseDiscountAmount,
+            shippingDiscountAmount: 0,
+            discountAmount: merchandiseDiscountAmount
+        };
+    }
+
+    evaluateCouponDiscount(coupon: Coupon, subtotal: number, deliveryCharge: number): number {
+        return this.evaluateCouponBreakdown(coupon, subtotal, deliveryCharge).discountAmount;
     }
 
     async calculateCouponPreview(dto: ValidateCouponDto, userId?: string): Promise<ApiResponse<any>> {
@@ -101,13 +134,27 @@ export class CouponService {
                 where: { id: SINGLETON_MEGA_DISCOUNT_ID }
             });
         } catch {
-            megaDiscountRecord = null;
+            throw new HttpException(
+                'Pricing is temporarily unavailable. Please try again.',
+                HttpStatus.SERVICE_UNAVAILABLE
+            );
         }
+
+        // Batch-load all unique products in a single query to prevent N+1 lookups
+        const uniqueProductIds = Array.from(
+            new Set((dto.items || []).map((item) => item.productId).filter(Boolean))
+        );
+        const products = uniqueProductIds.length > 0
+            ? await this.dataSource.getRepository(Product).find({
+                  where: { id: In(uniqueProductIds) }
+              })
+            : [];
+        const productMap = new Map<string, Product>(products.map((p) => [p.id, p]));
 
         // Calculate server subtotal with ProductPricingResolver
         let serverSubtotal = 0;
         for (const item of dto.items || []) {
-            const product = await this.productRepository.findOne(item.productId);
+            const product = productMap.get(item.productId);
             if (product) {
                 const unitPrice = ProductPricingResolver.resolveUnitPrice({
                     price: Number(product.price) || 0,
@@ -139,8 +186,11 @@ export class CouponService {
 
         // Only an exact zone id or district gets the inside-Dhaka fee (no substring matching).
         const deliveryCharge = chargeForClientZone(dto.deliveryZone);
-        const discountAmount = this.evaluateCouponDiscount(coupon, serverSubtotal, deliveryCharge);
-        const finalTotal = this.roundTwoDecimals(Math.max(0, serverSubtotal + deliveryCharge - discountAmount));
+        const { merchandiseDiscountAmount, shippingDiscountAmount, discountAmount } =
+            this.evaluateCouponBreakdown(coupon, serverSubtotal, deliveryCharge);
+        const finalTotal = this.roundTwoDecimals(
+            Math.max(0, serverSubtotal - merchandiseDiscountAmount + deliveryCharge - shippingDiscountAmount)
+        );
 
         return ResponseUtils.successResponseHandler(200, 'Coupon applied successfully.', 'data', {
             valid: true,
@@ -150,6 +200,8 @@ export class CouponService {
             discountValue: coupon.discountValue,
             subtotal: this.roundTwoDecimals(serverSubtotal),
             deliveryCharge,
+            merchandiseDiscountAmount,
+            shippingDiscountAmount,
             discountAmount,
             finalTotal
         });
@@ -163,7 +215,14 @@ export class CouponService {
         userId: string | null,
         orderId: string,
         phone?: string | null
-    ): Promise<{ couponId: string; couponCode: string; discountAmount: number }> {
+    ): Promise<{
+        couponId: string;
+        couponCode: string;
+        discountAmount: number;
+        merchandiseDiscountAmount: number;
+        shippingDiscountAmount: number;
+        discountType: CouponDiscountType;
+    }> {
         const normalizedCode = code.trim().toUpperCase();
 
         // 1. Lock Coupon row FOR UPDATE
@@ -203,8 +262,9 @@ export class CouponService {
             }
         }
 
-        // 3. Calculate Server Discount
-        const discountAmount = this.evaluateCouponDiscount(coupon, serverSubtotal, deliveryCharge);
+        // 3. Calculate Server Discount (separated into merchandise vs shipping)
+        const { merchandiseDiscountAmount, shippingDiscountAmount, discountAmount } =
+            this.evaluateCouponBreakdown(coupon, serverSubtotal, deliveryCharge);
 
         // 4. Create CouponUsage Record
         const couponUsage = queryRunner.manager.create(CouponUsage, {
@@ -223,7 +283,10 @@ export class CouponService {
         return {
             couponId: coupon.id,
             couponCode: coupon.code,
-            discountAmount
+            discountAmount,
+            merchandiseDiscountAmount,
+            shippingDiscountAmount,
+            discountType: coupon.discountType
         };
     }
 
@@ -294,6 +357,12 @@ export class CouponService {
                 }
                 dto.code = normalizedCode;
             }
+        }
+
+        const effectiveStartDate = dto.startDate !== undefined ? dto.startDate : coupon.startDate;
+        const effectiveEndDate = dto.endDate !== undefined ? dto.endDate : coupon.endDate;
+        if (effectiveStartDate && effectiveEndDate && new Date(effectiveStartDate) >= new Date(effectiveEndDate)) {
+            throw new HttpException('End date must be after start date.', HttpStatus.BAD_REQUEST);
         }
 
         const updatePayload: any = { ...dto };

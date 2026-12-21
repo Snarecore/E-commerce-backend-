@@ -349,7 +349,7 @@ export class AuditLogInterceptor implements NestInterceptor {
         }
 
         // 10. CMS Pages & Policies
-        if (cleanUrl.includes('policy') || cleanUrl.includes('-cms')) {
+        if (cleanUrl.includes('policies/') || cleanUrl.includes('policy') || cleanUrl.includes('-cms')) {
             const pageName = url.split('/').pop()?.replace(/-cms$/, '').replace(/^policy-/, 'policy ') || 'CMS page';
             return {
                 module: AuditModule.CMS,

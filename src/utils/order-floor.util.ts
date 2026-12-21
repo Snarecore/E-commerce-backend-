@@ -1,3 +1,10 @@
+import {
+    computePercentageAmount,
+    fromPaisa,
+    toBasisPoints,
+    toPaisaBigInt
+} from './pricing-resolver.util';
+
 /**
  * Minimum payable rule for orders (the "floor price").
  *
@@ -18,8 +25,9 @@ export function maxCouponDiscountPercent(): number {
 
 /** The coupon discount after the floor: never more than the allowed share of the subtotal. */
 export function capCouponDiscount(merchandiseSubtotal: number, discount: number): number {
-    const subtotal = Math.max(0, Number(merchandiseSubtotal) || 0);
-    const cap = (subtotal * maxCouponDiscountPercent()) / 100;
-    const capped = Math.min(Math.max(0, Number(discount) || 0), cap);
-    return Math.round((capped + Number.EPSILON) * 100) / 100;
+    const subtotalPaisa = toPaisaBigInt(merchandiseSubtotal);
+    const discountPaisa = toPaisaBigInt(discount);
+    const capPaisa = computePercentageAmount(subtotalPaisa, toBasisPoints(maxCouponDiscountPercent()));
+    const cappedPaisa = discountPaisa > capPaisa ? capPaisa : discountPaisa;
+    return fromPaisa(cappedPaisa);
 }

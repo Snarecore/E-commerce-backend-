@@ -79,6 +79,12 @@ export class Orders extends AbstractEntity {
     @Column({ type: 'decimal', precision: 10, scale: 2, default: 0 })
     discountAmount: number;
 
+    @Column({ type: 'decimal', precision: 12, scale: 2, nullable: true })
+    merchandiseDiscountAmount: number | null;
+
+    @Column({ type: 'decimal', precision: 12, scale: 2, nullable: true })
+    shippingDiscountAmount: number | null;
+
     @Column({ type: 'boolean', default: false })
     megaDiscountApplied: boolean;
 

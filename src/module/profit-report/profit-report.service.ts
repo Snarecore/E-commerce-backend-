@@ -20,6 +20,18 @@ export function toCsvCell(value: unknown): string {
 
 @Injectable()
 export class ProfitReportService {
+    // Relational column first (populated for all new orders), then legacy snapshot, then legacy order column.
+    private static readonly MERCHANDISE_DISCOUNT_SQL = `COALESCE(o.merchandiseDiscountAmount, CAST(JSON_UNQUOTE(JSON_EXTRACT(o.authoritativeSnapshot, '$.merchandiseDiscountAmount')) AS DECIMAL(12,2)), o.discountAmount)`;
+    private static readonly SHIPPING_DISCOUNT_SQL = `COALESCE(o.shippingDiscountAmount, CAST(JSON_UNQUOTE(JSON_EXTRACT(o.authoritativeSnapshot, '$.shippingDiscountAmount')) AS DECIMAL(12,2)), 0)`;
+    private static readonly DELIVERY_COLLECTED_SQL = `GREATEST(0, o.deliveryCharge - ${ProfitReportService.SHIPPING_DISCOUNT_SQL})`;
+    // Direct saved line allocation on order-summary (zero JSON_TABLE dependency), with legacy proportional fallback.
+    private static readonly ITEM_ALLOCATED_DISCOUNT_SQL = `COALESCE(
+        os.allocatedCouponDiscount,
+        CASE WHEN o.subtotal > 0 THEN
+            (os.price * os.quantity / o.subtotal) * ${ProfitReportService.MERCHANDISE_DISCOUNT_SQL}
+        ELSE 0 END
+    )`;
+
     constructor(private readonly dataSource: DataSource) {}
 
     private buildStatusCondition(scope?: ProfitReportStatusScope, customStatus?: string): { sql: string; params: any[] } {
@@ -78,13 +90,15 @@ export class ProfitReportService {
                 : [...statusCond.params, ...dateCond.params];
 
             // With a category filter, revenue is that category's share of each order: its own line
-            // totals, with the order's coupon discount allocated pro rata. Delivery is not category
-            // revenue. (Summing whole-order subtotals would credit other categories' sales to it.)
+            // totals, with the order's merchandise coupon discount allocated pro rata. Delivery
+            // and free-shipping subsidies are excluded from product/merchandise revenue.
+            const merchandiseDiscountSql = ProfitReportService.MERCHANDISE_DISCOUNT_SQL;
+            const deliveryCollectedSql = ProfitReportService.DELIVERY_COLLECTED_SQL;
             const orderStatsQuery = dto.mainCategoryId ? `
                 SELECT
                     COUNT(DISTINCT o.id) as totalOrders,
                     COALESCE(SUM(os.price * os.quantity), 0) as subtotalRevenue,
-                    COALESCE(SUM(CASE WHEN o.subtotal > 0 THEN o.discountAmount * (os.price * os.quantity) / o.subtotal ELSE 0 END), 0) as couponDiscount,
+                    COALESCE(SUM(${ProfitReportService.ITEM_ALLOCATED_DISCOUNT_SQL}), 0) as couponDiscount,
                     0 as deliveryCollected
                 FROM orders o
                 JOIN \`order-summary\` os ON os.orderId = o.id
@@ -93,8 +107,8 @@ export class ProfitReportService {
                 SELECT 
                     COUNT(o.id) as totalOrders,
                     COALESCE(SUM(o.subtotal), 0) as subtotalRevenue,
-                    COALESCE(SUM(o.discountAmount), 0) as couponDiscount,
-                    COALESCE(SUM(o.deliveryCharge), 0) as deliveryCollected
+                    COALESCE(SUM(${merchandiseDiscountSql}), 0) as couponDiscount,
+                    COALESCE(SUM(${deliveryCollectedSql}), 0) as deliveryCollected
                 FROM orders o
                 WHERE ${statusCond.sql} AND ${dateCond.sql}
             `;
@@ -180,13 +194,15 @@ export class ProfitReportService {
             else if (dto.period === 'monthly') dateFormat = '%Y-%m';
             else if (dto.period === 'yearly') dateFormat = '%Y';
 
+            const merchandiseDiscountSql = ProfitReportService.MERCHANDISE_DISCOUNT_SQL;
+            const deliveryCollectedSql = ProfitReportService.DELIVERY_COLLECTED_SQL;
             const orderTrendQuery = `
                 SELECT 
                     DATE_FORMAT(${localCreatedAt}, '${dateFormat}') as dateGroup,
                     DATE_FORMAT(MIN(${localCreatedAt}), '%Y-%m-%d') as displayDate,
                     COUNT(o.id) as ordersCount,
-                    COALESCE(SUM(o.subtotal - o.discountAmount), 0) as netRevenue,
-                    COALESCE(SUM(o.deliveryCharge), 0) as deliveryCollected
+                    COALESCE(SUM(o.subtotal - ${merchandiseDiscountSql}), 0) as netRevenue,
+                    COALESCE(SUM(${deliveryCollectedSql}), 0) as deliveryCollected
                 FROM orders o
                 WHERE ${statusCond.sql} AND ${dateCond.sql}
                 GROUP BY dateGroup
@@ -253,11 +269,7 @@ export class ProfitReportService {
                     MIN(os.unitCostPrice) as minUnitCost,
                     MAX(os.unitCostPrice) as maxUnitCost,
                     MAX(os.costSource) as costSource,
-                    COALESCE(SUM(
-                        CASE WHEN o.subtotal > 0 THEN 
-                            (os.price * os.quantity / o.subtotal) * o.discountAmount 
-                        ELSE 0 END
-                    ), 0) as allocatedCouponDiscount
+                    COALESCE(SUM(${ProfitReportService.ITEM_ALLOCATED_DISCOUNT_SQL}), 0) as allocatedCouponDiscount
                 FROM orders o
                 JOIN \`order-summary\` os ON os.orderId = o.id
                 WHERE ${statusCond.sql} AND ${dateCond.sql}
@@ -339,6 +351,7 @@ export class ProfitReportService {
                     COUNT(DISTINCT o.id) as ordersCount,
                     COALESCE(SUM(os.quantity), 0) as quantitySold,
                     COALESCE(SUM(os.price * os.quantity), 0) as grossRevenue,
+                    COALESCE(SUM(${ProfitReportService.ITEM_ALLOCATED_DISCOUNT_SQL}), 0) as allocatedCouponDiscount,
                     COALESCE(SUM(os.totalCost), 0) as cogs
                 FROM orders o
                 JOIN \`order-summary\` os ON os.orderId = o.id
@@ -351,7 +364,9 @@ export class ProfitReportService {
             const rows = await this.dataSource.query(query, [...statusCond.params, ...dateCond.params]);
 
             const data = rows.map((r: any) => {
-                const netRevenue = Number(Number(r.grossRevenue || 0).toFixed(2));
+                const grossRevenue = Number(r.grossRevenue || 0);
+                const couponDiscount = Number(r.allocatedCouponDiscount || 0);
+                const netRevenue = Number(Math.max(0, grossRevenue - couponDiscount).toFixed(2));
                 const cogs = Number(Number(r.cogs || 0).toFixed(2));
                 const grossProfit = Number((netRevenue - cogs).toFixed(2));
                 const grossMargin = netRevenue > 0 ? Number(((grossProfit / netRevenue) * 100).toFixed(2)) : 0;
@@ -361,6 +376,8 @@ export class ProfitReportService {
                     categoryName: r.categoryName,
                     ordersCount: Number(r.ordersCount || 0),
                     quantitySold: Number(r.quantitySold || 0),
+                    grossRevenue: Number(grossRevenue.toFixed(2)),
+                    couponDiscount: Number(couponDiscount.toFixed(2)),
                     netRevenue,
                     cogs,
                     grossProfit,
@@ -391,6 +408,8 @@ export class ProfitReportService {
             const countRes = await this.dataSource.query(countQuery, [...statusCond.params, ...dateCond.params]);
             const total = Number(countRes[0]?.total || 0);
 
+            const merchandiseDiscountSql = ProfitReportService.MERCHANDISE_DISCOUNT_SQL;
+            const deliveryCollectedSql = ProfitReportService.DELIVERY_COLLECTED_SQL;
             const query = `
                 SELECT 
                     o.id,
@@ -398,8 +417,8 @@ export class ProfitReportService {
                     o.createdAt,
                     o.status,
                     o.subtotal,
-                    o.discountAmount as couponDiscount,
-                    o.deliveryCharge,
+                    ${merchandiseDiscountSql} as couponDiscount,
+                    ${deliveryCollectedSql} as deliveryCharge,
                     u.name as customerName,
                     COALESCE(SUM(os.totalCost), 0) as orderCogs,
                     SUM(CASE WHEN os.costSource = 'UNKNOWN' THEN 1 ELSE 0 END) as unknownItemCount
@@ -407,7 +426,7 @@ export class ProfitReportService {
                 LEFT JOIN \`user\` u ON u.id = o.userId
                 LEFT JOIN \`order-summary\` os ON os.orderId = o.id
                 WHERE ${statusCond.sql} AND ${dateCond.sql}
-                GROUP BY o.id, o.orderId, o.createdAt, o.status, o.subtotal, o.discountAmount, o.deliveryCharge, u.name
+                GROUP BY o.id, o.orderId, o.createdAt, o.status, o.subtotal, couponDiscount, deliveryCharge, u.name
                 ORDER BY o.createdAt DESC
                 LIMIT ? OFFSET ?
             `;
@@ -458,6 +477,8 @@ export class ProfitReportService {
         const statusCond = this.buildStatusCondition(dto.statusScope, dto.customStatus);
         const dateCond = this.buildDateCondition(dto.startDate, dto.endDate);
 
+        const merchandiseDiscountSql = ProfitReportService.MERCHANDISE_DISCOUNT_SQL;
+        const deliveryCollectedSql = ProfitReportService.DELIVERY_COLLECTED_SQL;
         const query = `
             SELECT 
                 o.orderId,
@@ -465,14 +486,14 @@ export class ProfitReportService {
                 o.status,
                 COALESCE(u.name, 'Guest') as customerName,
                 o.subtotal,
-                o.discountAmount as couponDiscount,
+                ${merchandiseDiscountSql} as couponDiscount,
                 COALESCE(SUM(os.totalCost), 0) as orderCogs,
-                o.deliveryCharge
+                ${deliveryCollectedSql} as deliveryCharge
             FROM orders o
             LEFT JOIN \`user\` u ON u.id = o.userId
             LEFT JOIN \`order-summary\` os ON os.orderId = o.id
             WHERE ${statusCond.sql} AND ${dateCond.sql}
-            GROUP BY o.id, o.orderId, o.createdAt, o.status, u.name, o.subtotal, o.discountAmount, o.deliveryCharge
+            GROUP BY o.id, o.orderId, o.createdAt, o.status, u.name, o.subtotal, couponDiscount, deliveryCharge
             ORDER BY o.createdAt DESC
             LIMIT ${MAX_CSV_ROWS}
         `;

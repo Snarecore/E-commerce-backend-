@@ -174,9 +174,9 @@ const HEADER_FOOTER_SETTINGS = {
     footerSectionThreeTitle: 'Customer Care & Policies',
     footerSectionThree: [
         { value: 'Privacy Policy', link: '/privacy-policy' },
-        { value: 'Return & Refund Policy', link: '/exchange-policy' },
+        { value: 'Return & Refund Policy', link: '/refund-return-policy' },
         { value: 'Terms & Conditions', link: '/terms-conditions' },
-        { value: 'FAQ & Support', link: '/faq' }
+        { value: 'FAQ & Support', link: '/faqs' }
     ]
 };
 
@@ -262,67 +262,16 @@ async function seedFooterAndPolicies() {
         console.log('  ✓ Created new Header-Footer CMS record');
     }
 
-    // 2. Update Privacy Policy CMS
-    console.log('📌 Updating Privacy Policy CMS...');
-    const privRows = await ds.query('SELECT id FROM `privacy-policy-cms` LIMIT 1');
-    if (privRows.length > 0) {
+    // Seed missing policies only. Preserve the store's published copy.
+    for (const [slug, page] of [
+        ['privacy-policy', PRIVACY_POLICY],
+        ['refund-return-policy', RETURN_REFUND_POLICY],
+        ['terms-conditions', TERMS_AND_CONDITIONS],
+    ]) {
         await ds.query(
-            `UPDATE \`privacy-policy-cms\` SET title = ?, description = ?, updatedAt = NOW() WHERE id = ?`,
-            [PRIVACY_POLICY.title, PRIVACY_POLICY.description, privRows[0].id]
+            'INSERT INTO policy_pages (slug, title, description) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE slug = slug',
+            [slug, page.title, page.description]
         );
-        console.log('  ✓ Updated `privacy-policy-cms` table');
-    }
-
-    // Also update policy-one-cms for dynamic route mapping
-    const p1Rows = await ds.query('SELECT id FROM `policy-one-cms` LIMIT 1');
-    if (p1Rows.length > 0) {
-        await ds.query(
-            `UPDATE \`policy-one-cms\` SET title = ?, description = ?, updatedAt = NOW() WHERE id = ?`,
-            [PRIVACY_POLICY.title, PRIVACY_POLICY.description, p1Rows[0].id]
-        );
-        console.log('  ✓ Updated `policy-one-cms` table');
-    }
-
-    // 3. Update Return & Refund Policy CMS
-    console.log('📌 Updating Return & Refund Policy CMS...');
-    const retRows = await ds.query('SELECT id FROM `return_policy_cms` LIMIT 1');
-    if (retRows.length > 0) {
-        await ds.query(
-            `UPDATE \`return_policy_cms\` SET title = ?, description = ?, updatedAt = NOW() WHERE id = ?`,
-            [RETURN_REFUND_POLICY.title, RETURN_REFUND_POLICY.description, retRows[0].id]
-        );
-        console.log('  ✓ Updated `return_policy_cms` table');
-    }
-
-    // Also update policy-two-cms for dynamic route mapping
-    const p2Rows = await ds.query('SELECT id FROM `policy-two-cms` LIMIT 1');
-    if (p2Rows.length > 0) {
-        await ds.query(
-            `UPDATE \`policy-two-cms\` SET title = ?, description = ?, updatedAt = NOW() WHERE id = ?`,
-            [RETURN_REFUND_POLICY.title, RETURN_REFUND_POLICY.description, p2Rows[0].id]
-        );
-        console.log('  ✓ Updated `policy-two-cms` table');
-    }
-
-    // 4. Update Terms & Conditions CMS
-    console.log('📌 Updating Terms & Conditions CMS...');
-    const termsRows = await ds.query('SELECT id FROM `terms_and_conditions_cms` LIMIT 1');
-    if (termsRows.length > 0) {
-        await ds.query(
-            `UPDATE \`terms_and_conditions_cms\` SET title = ?, description = ?, updatedAt = NOW() WHERE id = ?`,
-            [TERMS_AND_CONDITIONS.title, TERMS_AND_CONDITIONS.description, termsRows[0].id]
-        );
-        console.log('  ✓ Updated `terms_and_conditions_cms` table');
-    }
-
-    // Also update policy-three-cms for dynamic route mapping
-    const p3Rows = await ds.query('SELECT id FROM `policy-three-cms` LIMIT 1');
-    if (p3Rows.length > 0) {
-        await ds.query(
-            `UPDATE \`policy-three-cms\` SET title = ?, description = ?, updatedAt = NOW() WHERE id = ?`,
-            [TERMS_AND_CONDITIONS.title, TERMS_AND_CONDITIONS.description, p3Rows[0].id]
-        );
-        console.log('  ✓ Updated `policy-three-cms` table');
     }
 
     console.log('\n🎉 Successfully updated Footer links, Privacy Policy, Return/Refund Policy, and Terms & Conditions!');

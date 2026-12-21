@@ -1,10 +1,18 @@
-import { DataSource, EntityTarget } from 'typeorm';
-import { AbstractRepository } from '../../../../database/abstract.repository';
-import { PolicyCmsEntity } from './entities/policy-cms.entity';
+import { Injectable } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
+import { PolicyPage } from './entities/policy-cms.entity';
+import { PolicyContent, PolicySlug } from './policy-cms.type';
 
-/** One instance per policy table; created by PolicyCmsModule's factory providers. */
-export class PolicyCmsRepository extends AbstractRepository<PolicyCmsEntity> {
-	constructor(dataSource: DataSource, entity: EntityTarget<PolicyCmsEntity>) {
-		super(dataSource, entity);
-	}
+@Injectable()
+export class PolicyCmsRepository {
+    constructor(@InjectRepository(PolicyPage) private readonly pages: Repository<PolicyPage>) {}
+
+    read(slug: PolicySlug) {
+        return this.pages.findOneBy({ slug });
+    }
+
+    save(data: PolicyContent) {
+        return this.pages.upsert(data, ['slug']);
+    }
 }

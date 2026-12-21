@@ -1,4 +1,5 @@
 import { ProductPricingResolver } from "../../utils/pricing.engine";
+import { allocateDiscountLargestRemainder, fromPaisa, toPaisa } from "../../utils/pricing-resolver.util";
 import { HttpException, HttpStatus, Injectable, Logger, OnModuleInit, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ResponseUtils, ApiResponse } from '../../utils/response.utils';
@@ -179,8 +180,11 @@ export class OrdersService {
                     where: { id: SINGLETON_MEGA_DISCOUNT_ID }
                 });
             } catch (err) {
-                this.logger.warn(`Mega discount lookup failed, previewing without it: ${err instanceof Error ? err.message : String(err)}`);
-                megaDiscountRecord = null;
+                this.logger.error(`Mega discount lookup failed during preview: ${err instanceof Error ? err.message : String(err)}`);
+                throw new HttpException(
+                    'Pricing is temporarily unavailable. Please try again.',
+                    HttpStatus.SERVICE_UNAVAILABLE
+                );
             }
 
             let subtotal = 0;
@@ -232,6 +236,8 @@ export class OrdersService {
             const deliveryCharge = calculatedItems.length > 0 ? delivery.charge : 0;
 
             let discountAmount = 0;
+            let merchandiseDiscountAmount = 0;
+            let shippingDiscountAmount = 0;
             let validatedCouponCode: string | null = null;
 
             if (dto.couponCode && this.couponService) {
@@ -245,22 +251,46 @@ export class OrdersService {
                     const data = validateRes?.data || validateRes;
                     if (data?.valid || data?.discountAmount !== undefined) {
                         discountAmount = Number(data.discountAmount) || 0;
+                        merchandiseDiscountAmount =
+                            data.merchandiseDiscountAmount !== undefined
+                                ? Number(data.merchandiseDiscountAmount) || 0
+                                : data.discountType === 'FREE_SHIPPING'
+                                  ? 0
+                                  : discountAmount;
+                        shippingDiscountAmount =
+                            data.shippingDiscountAmount !== undefined
+                                ? Number(data.shippingDiscountAmount) || 0
+                                : data.discountType === 'FREE_SHIPPING'
+                                  ? discountAmount
+                                  : 0;
                         validatedCouponCode = data.couponCode || dto.couponCode;
                     }
                 } catch (err) {
-                    this.logger.warn(`Coupon preview failed for "${dto.couponCode}": ${err instanceof Error ? err.message : String(err)}`);
+                    // Propagate infrastructure / pricing availability errors (5xx or non-HTTP failures)
+                    // instead of silently treating them as an invalid coupon.
+                    if (!(err instanceof HttpException) || err.getStatus() >= 500) {
+                        throw err;
+                    }
+                    this.logger.warn(`Coupon preview rejected for "${dto.couponCode}": ${err.message}`);
                     discountAmount = 0;
+                    merchandiseDiscountAmount = 0;
+                    shippingDiscountAmount = 0;
                 }
             }
 
             const subtotalRounded = Math.round((subtotal + Number.EPSILON) * 100) / 100;
-            const totalAmount = Math.max(0, Math.round((subtotalRounded + deliveryCharge - discountAmount + Number.EPSILON) * 100) / 100);
+            const totalAmount = Math.max(
+                0,
+                Math.round((subtotalRounded - merchandiseDiscountAmount + deliveryCharge - shippingDiscountAmount + Number.EPSILON) * 100) / 100
+            );
 
             const result = {
                 subtotal: subtotalRounded,
                 deliveryCharge,
                 deliveryZone: delivery.zone,
                 district: delivery.district,
+                merchandiseDiscountAmount,
+                shippingDiscountAmount,
                 discountAmount,
                 couponCode: validatedCouponCode,
                 totalAmount,
@@ -272,9 +302,16 @@ export class OrdersService {
             };
 
             return ResponseUtils.successResponseHandler(200, 'Order preview calculated successfully.', 'data', result);
-        } catch (error: any) {
+        } catch (error: unknown) {
+            if (error instanceof HttpException) {
+                throw error;
+            }
+            this.logger.error(
+                'Failed to calculate order preview',
+                error instanceof Error ? error.stack : String(error)
+            );
             throw new HttpException(
-                error.message || 'Failed to calculate order preview.',
+                'Failed to calculate order preview.',
                 HttpStatus.INTERNAL_SERVER_ERROR
             );
         }
@@ -547,6 +584,10 @@ export class OrdersService {
                         product: Product;
                         quantity: number;
                         unitPrice: number;
+                        originalUnitPrice: number;
+                        productDiscountAmount: number;
+                        priceAfterProductDiscount: number;
+                        megaDiscountAmount: number;
                         selectedSize?: string;
                     }> = [];
 
@@ -556,11 +597,12 @@ export class OrdersService {
                         const selectedSize = ((itemDto as any).size || (itemDto as any).selectedSize || (itemDto as any).sizeName || (itemDto as any).colorSize || '').trim();
                         const product = lockedProductMap.get(pid)!;
 
-                        const unitPrice = ProductPricingResolver.resolveUnitPrice({
+                        const breakdown = ProductPricingResolver.resolveBreakdown({
                             price: Number(product.price) || 0,
                             discountType: product.discountType,
                             discountAmount: Number(product.discountAmount) || 0
                         }, megaDiscountRecord);
+                        const unitPrice = breakdown.sellingPrice;
 
                         subtotal += unitPrice * qty;
 
@@ -568,6 +610,10 @@ export class OrdersService {
                             product,
                             quantity: qty,
                             unitPrice,
+                            originalUnitPrice: breakdown.originalPrice,
+                            productDiscountAmount: breakdown.productDiscountAmount,
+                            priceAfterProductDiscount: breakdown.priceAfterProductDiscount,
+                            megaDiscountAmount: breakdown.megaDiscountAmount,
                             selectedSize: selectedSize || undefined
                         });
                     }
@@ -621,6 +667,8 @@ export class OrdersService {
                     }
 
                     let discountAmount = 0;
+                    let merchandiseDiscountAmount = 0;
+                    let shippingDiscountAmount = 0;
                     let couponId: string | null = null;
                     let couponCode: string | null = null;
 
@@ -637,10 +685,25 @@ export class OrdersService {
                         couponId = couponRes.couponId;
                         couponCode = couponRes.couponCode;
                         discountAmount = couponRes.discountAmount;
+                        merchandiseDiscountAmount =
+                            couponRes.merchandiseDiscountAmount !== undefined
+                                ? couponRes.merchandiseDiscountAmount
+                                : couponRes.discountType === 'FREE_SHIPPING'
+                                  ? 0
+                                  : discountAmount;
+                        shippingDiscountAmount =
+                            couponRes.shippingDiscountAmount !== undefined
+                                ? couponRes.shippingDiscountAmount
+                                : couponRes.discountType === 'FREE_SHIPPING'
+                                  ? discountAmount
+                                  : 0;
                     }
 
                     const subtotalRounded = Math.round((subtotal + Number.EPSILON) * 100) / 100;
-                    const totalAmount = Math.max(0, Math.round((subtotalRounded + deliveryCharge - discountAmount + Number.EPSILON) * 100) / 100);
+                    const totalAmount = Math.max(
+                        0,
+                        Math.round((subtotalRounded - merchandiseDiscountAmount + deliveryCharge - shippingDiscountAmount + Number.EPSILON) * 100) / 100
+                    );
 
                     const nowIso = new Date().toISOString();
 
@@ -666,6 +729,64 @@ export class OrdersService {
 
                     const isCodOrder = !finalPaymentMethod || ['COD', 'CASH_ON_DELIVERY'].includes(finalPaymentMethod.toUpperCase());
                     const confirmationDeadline = orderConfirmationDeadline();
+
+                    // Calculate line allocations once in integer paisa and verify financial invariants
+                    // before persisting to both authoritativeSnapshot and relational columns.
+                    const lineSubtotalsPaisa = preparedItems.map((p) => toPaisa(p.unitPrice) * p.quantity);
+                    const merchandiseSubtotalPaisa = toPaisa(subtotalRounded);
+                    const merchandiseDiscountPaisa = toPaisa(merchandiseDiscountAmount);
+                    const shippingDiscountPaisa = toPaisa(shippingDiscountAmount);
+                    const deliveryChargePaisa = toPaisa(deliveryCharge);
+                    const allocatedDiscountsPaisa = allocateDiscountLargestRemainder(
+                        lineSubtotalsPaisa,
+                        merchandiseDiscountPaisa
+                    );
+
+                    const financialItems = preparedItems.map((p, idx) => {
+                        const linePaisa = lineSubtotalsPaisa[idx];
+                        const allocPaisa = allocatedDiscountsPaisa[idx] ?? 0;
+                        const netPaisa = linePaisa - allocPaisa;
+                        if (allocPaisa < 0 || allocPaisa > linePaisa || netPaisa < 0) {
+                            this.logger.error(
+                                `Financial invariant violated for order ${uniqueOrderId} line ${idx}: linePaisa=${linePaisa}, allocPaisa=${allocPaisa}`
+                            );
+                            throw new HttpException(
+                                'Order pricing validation failed. Please try again.',
+                                HttpStatus.INTERNAL_SERVER_ERROR
+                            );
+                        }
+                        return {
+                            ...p,
+                            lineSubtotal: fromPaisa(linePaisa),
+                            allocatedCouponDiscount: fromPaisa(allocPaisa),
+                            netLineAmount: fromPaisa(netPaisa),
+                            unitCostPrice: Number(p.product.cost) > 0 ? Number(p.product.cost) : 0
+                        };
+                    });
+
+                    const sumLineSubtotalsPaisa = lineSubtotalsPaisa.reduce((sum, v) => sum + v, 0);
+                    const sumAllocatedPaisa = allocatedDiscountsPaisa.reduce((sum, v) => sum + v, 0);
+                    const sumNetLinePaisa = financialItems.reduce((sum, f) => sum + toPaisa(f.netLineAmount), 0);
+                    const expectedTotalPaisa = Math.max(
+                        0,
+                        merchandiseSubtotalPaisa - merchandiseDiscountPaisa + deliveryChargePaisa - shippingDiscountPaisa
+                    );
+                    if (
+                        sumLineSubtotalsPaisa !== merchandiseSubtotalPaisa ||
+                        sumAllocatedPaisa !== Math.min(merchandiseDiscountPaisa, merchandiseSubtotalPaisa) ||
+                        sumNetLinePaisa !== merchandiseSubtotalPaisa - sumAllocatedPaisa ||
+                        shippingDiscountPaisa > deliveryChargePaisa ||
+                        toPaisa(totalAmount) !== expectedTotalPaisa
+                    ) {
+                        this.logger.error(
+                            `Order financial invariant violated for ${uniqueOrderId}: sumLines=${sumLineSubtotalsPaisa}, subtotal=${merchandiseSubtotalPaisa}, sumAlloc=${sumAllocatedPaisa}, merchDisc=${merchandiseDiscountPaisa}, sumNet=${sumNetLinePaisa}, shipDisc=${shippingDiscountPaisa}, delivery=${deliveryChargePaisa}, total=${toPaisa(totalAmount)}, expected=${expectedTotalPaisa}`
+                        );
+                        throw new HttpException(
+                            'Order pricing validation failed. Please try again.',
+                            HttpStatus.INTERNAL_SERVER_ERROR
+                        );
+                    }
+
                     const orderEntity = queryRunner.manager.create(Orders, {
                         orderId: uniqueOrderId,
                         userId: customerUserId || userId || null,
@@ -677,6 +798,8 @@ export class OrdersService {
                         couponId,
                         couponCode,
                         discountAmount,
+                        merchandiseDiscountAmount,
+                        shippingDiscountAmount,
                         megaDiscountApplied: isMegaDiscountApplied,
                         megaDiscountPercentage: megaDiscountPercentage,
                         currency: getStoreCurrency(),
@@ -692,15 +815,29 @@ export class OrdersService {
                         verificationProvider: consumedVerification ? consumedVerification.provider : null,
                         verificationChallengeId: consumedVerification ? consumedVerification.verificationId : null,
                         authoritativeSnapshot: {
+                            version: 2,
+                            currency: getStoreCurrency(),
                             subtotal: subtotalRounded,
+                            merchandiseSubtotal: subtotalRounded,
+                            merchandiseDiscountAmount,
+                            shippingDiscountAmount,
                             deliveryCharge,
                             discountAmount,
                             totalAmount,
-                            calculatedItems: preparedItems.map(p => ({
-                                productId: p.product.id,
-                                unitPrice: p.unitPrice,
-                                quantity: p.quantity,
-                                size: p.selectedSize || ''
+                            calculatedItems: financialItems.map((f) => ({
+                                productId: f.product.id,
+                                originalUnitPrice: f.originalUnitPrice,
+                                productDiscountAmount: f.productDiscountAmount,
+                                priceAfterProductDiscount: f.priceAfterProductDiscount,
+                                megaDiscountAmount: f.megaDiscountAmount,
+                                sellingUnitPrice: f.unitPrice,
+                                unitPrice: f.unitPrice,
+                                quantity: f.quantity,
+                                size: f.selectedSize || '',
+                                lineSubtotal: f.lineSubtotal,
+                                allocatedCouponDiscount: f.allocatedCouponDiscount,
+                                netLineAmount: f.netLineAmount,
+                                unitCostPrice: f.unitCostPrice
                             }))
                         },
                         // Online: the payment window. COD: no payment window, confirmation below applies.
@@ -719,10 +856,10 @@ export class OrdersService {
 
                     const savedOrder = await queryRunner.manager.save(orderEntity);
 
-                    for (const prepItem of preparedItems) {
-                        const unitCostPrice = Number(prepItem.product.cost) > 0 ? Number(prepItem.product.cost) : 0;
+                    for (const prepItem of financialItems) {
+                        const unitCostPrice = prepItem.unitCostPrice;
                         const totalCost = Number((unitCostPrice * prepItem.quantity).toFixed(2));
-                        const costSource = Number(prepItem.product.cost) > 0 ? CostSource.SNAPSHOT : CostSource.UNKNOWN;
+                        const costSource = unitCostPrice > 0 ? CostSource.SNAPSHOT : CostSource.UNKNOWN;
 
                         const summaryEntity = queryRunner.manager.create(OrderSummary, {
                             orderId: savedOrder.id,
@@ -731,6 +868,8 @@ export class OrdersService {
                             productImage: prepItem.product.featuredImage || '',
                             price: prepItem.unitPrice,
                             quantity: prepItem.quantity,
+                            allocatedCouponDiscount: prepItem.allocatedCouponDiscount,
+                            netLineAmount: prepItem.netLineAmount,
                             unitCostPrice,
                             totalCost,
                             costSource,
@@ -1748,14 +1887,56 @@ export class OrdersService {
 
             const shipmentMap = await this.getCustomerShipmentSummaries(ordersList.map((o) => o.id));
 
+            // Explicit allowlist mapping for customer-facing order responses (prevents leaking future internal columns).
             const enrichedData = ordersList.map((order) => {
                 const summariesWithFileUrl = (order.orderSummaries || []).map((summary) => ({
-                    ...summary,
+                    id: summary.id,
+                    orderId: summary.orderId,
+                    productId: summary.productId,
+                    productName: summary.productName,
+                    productImage: summary.productImage,
+                    price: summary.price,
+                    quantity: summary.quantity,
+                    returnedQuantity: summary.returnedQuantity,
+                    size: summary.size,
+                    selectedSize: summary.selectedSize,
+                    isExchanged: summary.isExchanged,
+                    exchangeCount: summary.exchangeCount,
+                    originalSize: summary.originalSize,
                     productFileUrl: productFileUrlMap.get(summary.productId) ?? null
                 }));
 
                 return {
-                    ...order,
+                    id: order.id,
+                    orderId: order.orderId,
+                    userId: order.userId,
+                    totalAmount: order.totalAmount,
+                    currency: order.currency,
+                    paymentMethod: order.paymentMethod,
+                    shippingAddress: order.shippingAddress,
+                    specialNote: order.specialNote,
+                    subtotal: order.subtotal,
+                    deliveryCharge: order.deliveryCharge,
+                    courierName: order.courierName,
+                    trackingId: order.trackingId,
+                    courierTrackingLink: order.courierTrackingLink,
+                    rejectionReason: order.rejectionReason,
+                    rejectionMessage: order.rejectionMessage,
+                    couponCode: order.couponCode,
+                    discountAmount: order.discountAmount,
+                    megaDiscountApplied: order.megaDiscountApplied,
+                    megaDiscountPercentage: order.megaDiscountPercentage,
+                    statusHistory: order.statusHistory,
+                    status: order.status,
+                    paymentStatus: order.paymentStatus,
+                    confirmationStatus: (order as any).confirmationStatus,
+                    confirmationDeadline: (order as any).confirmationDeadline,
+                    orderPaymentExpiresAt: (order as any).orderPaymentExpiresAt,
+                    isExchanged: order.isExchanged,
+                    exchangeCount: order.exchangeCount,
+                    isDeleted: order.isDeleted,
+                    createdAt: order.createdAt,
+                    updatedAt: order.updatedAt,
                     orderSummaries: summariesWithFileUrl,
                     shipment: shipmentMap.get(order.id) || null
                 };
@@ -2339,8 +2520,11 @@ export class OrdersService {
                 where: { id: SINGLETON_MEGA_DISCOUNT_ID }
             });
         } catch (err) {
-            this.logger.warn(`Mega discount lookup failed, pricing without it: ${err instanceof Error ? err.message : String(err)}`);
-            megaDiscountRecord = null;
+            this.logger.error(`Mega discount lookup failed during pricing: ${err instanceof Error ? err.message : String(err)}`);
+            throw new HttpException(
+                'Pricing is temporarily unavailable. Please try again.',
+                HttpStatus.SERVICE_UNAVAILABLE
+            );
         }
 
         const sanitizedItems: any[] = [];

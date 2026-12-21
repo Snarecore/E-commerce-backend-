@@ -1,4 +1,4 @@
-import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
+import { HttpException, HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { UploadMulterFile } from '../../space-module/space-service';
 import { SpaceService } from '../../space-module/space-service/space.service';
 import { ResponseUtils, ApiResponse } from '../../../utils/response.utils';
@@ -25,9 +25,20 @@ import { FirstCategory } from '../first-category/entities/first-category.entity'
 import { SecondCategory } from '../second-category/entities/second-category.entity';
 import { resolvePagination } from '../../../utils/pagination.util';
 import { planCatalogSizeEdit } from './stock/catalog-size-edit';
+import {
+    buildEffectivePriceSql,
+    MegaDiscountState,
+    resolveProductPricingBreakdown,
+    roundMoney,
+    roundSignedMoney
+} from '../../../utils/pricing-resolver.util';
+import { MegaDiscount } from '../../setting/mega-discount/entities/mega-discount.entity';
+import { SINGLETON_MEGA_DISCOUNT_ID } from '../../setting/mega-discount/mega-discount.repository';
 
 @Injectable()
 export class ProductService {
+    private readonly logger = new Logger(ProductService.name);
+
     static computeStockMetrics(product: { quantity?: number; sizeStock?: any; quantityAlert?: number }): {
         totalStock: number;
         stockStatus: 'OUT_OF_STOCK' | 'LOW_STOCK' | 'IN_STOCK';
@@ -54,6 +65,42 @@ export class ProductService {
             stockStatus,
             isOutOfStock: stockStatus === 'OUT_OF_STOCK',
             isLowStock: stockStatus === 'LOW_STOCK'
+        };
+    }
+
+    private async getActiveMegaDiscountState(): Promise<MegaDiscountState | null> {
+        try {
+            const repo = this.dataSource?.getRepository?.(MegaDiscount);
+            if (!repo) return null;
+            const record = await repo.findOne({ where: { id: SINGLETON_MEGA_DISCOUNT_ID } });
+            if (!record) return null;
+            return {
+                isActive: Boolean(record.isActive),
+                discountPercentage: Number(record.discountPercentage) || 0
+            };
+        } catch (error) {
+            this.logger.error(
+                `Failed to load active MegaDiscount state: ${error instanceof Error ? error.message : String(error)}`
+            );
+            throw new HttpException(
+                'Pricing is temporarily unavailable. Please try again.',
+                HttpStatus.SERVICE_UNAVAILABLE
+            );
+        }
+    }
+
+    private static computeAdminProfitMetrics(sellingPrice: number, cost: number | null | undefined) {
+        const hasCost = cost !== null && cost !== undefined && Number.isFinite(Number(cost)) && Number(cost) > 0;
+        const unitCost = hasCost ? roundMoney(Number(cost)) : null;
+        const estimatedGrossProfit = unitCost !== null ? roundSignedMoney(sellingPrice - unitCost) : null;
+        const grossMarginPercent =
+            unitCost !== null && sellingPrice > 0
+                ? roundSignedMoney(((sellingPrice - unitCost) / sellingPrice) * 100)
+                : null;
+        return {
+            estimatedGrossProfit,
+            grossMarginPercent,
+            isLoss: estimatedGrossProfit !== null ? estimatedGrossProfit < 0 : false
         };
     }
 
@@ -235,13 +282,11 @@ export class ProductService {
                 qb.andWhere('product.discountAmount > 0');
             }
 
-            const effectivePriceSql = `(
-                CASE 
-                    WHEN product.discountType = 'PERCENT' THEN (product.price * (1 - COALESCE(product.discountAmount, 0) / 100))
-                    WHEN product.discountType = 'FLAT' THEN GREATEST(0, product.price - COALESCE(product.discountAmount, 0))
-                    ELSE product.price
-                END
-            )`;
+            const megaDiscount = await this.getActiveMegaDiscountState();
+            const { sql: effectivePriceSql, params: effectivePriceParams } = buildEffectivePriceSql('product', megaDiscount);
+            if (Object.keys(effectivePriceParams).length > 0) {
+                qb.setParameters(effectivePriceParams);
+            }
 
             const minP = (dto.minPrice !== undefined && !isNaN(Number(dto.minPrice))) ? Number(dto.minPrice) : undefined;
             const maxP = (dto.maxPrice !== undefined && !isNaN(Number(dto.maxPrice))) ? Number(dto.maxPrice) : undefined;
@@ -295,9 +340,12 @@ export class ProductService {
 
             const enrichedData = (result?.data ?? []).map((product) => {
                 const stockMetrics = ProductService.computeStockMetrics(product);
+                const pricing = resolveProductPricingBreakdown(product, megaDiscount);
                 const item = {
                     ...product,
                     ...stockMetrics,
+                    sellingPrice: pricing.sellingPrice,
+                    pricing,
                     productImages: imagesByProductMap.get(product.id) || []
                 };
                 delete (item as any).cost;
@@ -397,11 +445,17 @@ export class ProductService {
                 imagesByProductId.set(img.productId, list);
             }
 
+            const megaDiscount = await this.getActiveMegaDiscountState();
             const enrichedData = result?.data?.map((product) => {
                 const stockMetrics = ProductService.computeStockMetrics(product);
+                const pricing = resolveProductPricingBreakdown(product, megaDiscount);
+                const profitMetrics = ProductService.computeAdminProfitMetrics(pricing.sellingPrice, product.cost);
                 return {
                     ...product,
                     ...stockMetrics,
+                    sellingPrice: pricing.sellingPrice,
+                    pricing,
+                    ...profitMetrics,
                     productImages: imagesByProductId.get(product.id) ?? []
                 };
             });
@@ -428,16 +482,22 @@ export class ProductService {
                 throw new HttpException('Data not found!', HttpStatus.BAD_REQUEST);
             }
 
-            const productImages = await this.productImageGalleryRepository.findAll({
-                productId: id,
-            });
+            const [productImages, megaDiscount] = await Promise.all([
+                this.productImageGalleryRepository.findAll({
+                    productId: id,
+                }),
+                this.getActiveMegaDiscountState()
+            ]);
 
             const stockMetrics = ProductService.computeStockMetrics(data);
+            const pricing = resolveProductPricingBreakdown(data, megaDiscount);
             const payload: ProductInterface = {
                 ...data,
                 ...stockMetrics,
+                sellingPrice: pricing.sellingPrice,
+                pricing,
                 productImages,
-            };
+            } as any;
             delete (payload as any).cost;
 
             return ResponseUtils.successResponseHandler(
@@ -459,16 +519,24 @@ export class ProductService {
                 throw new HttpException('Data not found!', HttpStatus.BAD_REQUEST);
             }
 
-            const productImages = await this.productImageGalleryRepository.findAll({
-                productId: id,
-            });
+            const [productImages, megaDiscount] = await Promise.all([
+                this.productImageGalleryRepository.findAll({
+                    productId: id,
+                }),
+                this.getActiveMegaDiscountState()
+            ]);
 
             const stockMetrics = ProductService.computeStockMetrics(data);
+            const pricing = resolveProductPricingBreakdown(data, megaDiscount);
+            const profitMetrics = ProductService.computeAdminProfitMetrics(pricing.sellingPrice, data.cost);
             const payload: ProductInterface = {
                 ...data,
                 ...stockMetrics,
+                sellingPrice: pricing.sellingPrice,
+                pricing,
+                ...profitMetrics,
                 productImages,
-            };
+            } as any;
 
             return ResponseUtils.successResponseHandler(
                 200,

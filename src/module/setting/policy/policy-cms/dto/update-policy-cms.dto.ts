@@ -1,12 +1,11 @@
-import { PartialType } from '@nestjs/mapped-types';
-import { IsNotEmpty } from 'class-validator';
+import { IsString, Length, MaxLength } from 'class-validator';
 
-export class BasePolicyCmsDto {
-	@IsNotEmpty()
-	title: string;
+export class UpdatePolicyCmsDto {
+    @IsString()
+    @Length(1, 255)
+    title: string;
 
-	@IsNotEmpty()
-	description: string;
+    @IsString()
+    @MaxLength(500000)
+    description: string;
 }
-
-export class UpdatePolicyCmsDto extends PartialType(BasePolicyCmsDto) {}

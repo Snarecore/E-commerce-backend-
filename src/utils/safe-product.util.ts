@@ -1,5 +1,9 @@
 import { Product } from "../module/inventory/product/entities/product.entity";
-import { resolveEffectiveProductPrice, MegaDiscountState } from "./pricing-resolver.util";
+import {
+    resolveEffectiveProductPrice,
+    MegaDiscountState,
+    ProductPricingBreakdown
+} from "./pricing-resolver.util";
 
 export interface SafeProduct {
     id: string;
@@ -11,7 +15,8 @@ export interface SafeProduct {
     videoUrl: string | null;
     summary: string | null;
     price: number;
-    cost: number | null;
+    sellingPrice: number;
+    pricing: ProductPricingBreakdown;
     discountType: string | null;
     discountAmount: number | null;
     mainCategoryId: string;
@@ -51,7 +56,6 @@ export function toSafeProduct(
         videoUrl,
         summary,
         price,
-        cost,
         discountType,
         discountAmount,
         mainCategoryId,
@@ -87,8 +91,9 @@ export function toSafeProduct(
         description: options?.isListingView ? null : description,
         videoUrl,
         summary,
-        price,
-        cost,
+        price: Number(price) || 0,
+        sellingPrice: resolved.effectivePrice,
+        pricing: resolved.pricing,
         discountType: resolved.discountType,
         discountAmount: resolved.discountAmount,
         mainCategoryId,
